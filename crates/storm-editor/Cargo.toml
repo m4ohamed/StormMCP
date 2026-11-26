@@ -1,0 +1,9 @@
+[package]
+name = "storm-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+storm-ast = { path = "../storm-ast" }
