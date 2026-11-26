@@ -1,0 +1,223 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use storm_ast::{parse_source, render_compact_signatures, ParsedFile, SupportedLang};
+use storm_spectral::{CodeGraph, ContextItemInput};
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "build",
+    "dist",
+    ".dart_tool",
+    ".venv",
+    "__pycache__",
+    ".idea",
+    ".vscode",
+];
+
+pub struct WorkspaceIndex {
+    pub root: PathBuf,
+    pub canonical_root: PathBuf,
+    pub files: HashMap<String, (String, ParsedFile)>,
+    pub read_errors: Vec<String>,
+}
+
+impl WorkspaceIndex {
+    pub fn new(root: PathBuf) -> Self {
+        let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let mut idx = Self {
+            root,
+            canonical_root,
+            files: HashMap::new(),
+            read_errors: Vec::new(),
+        };
+        idx.refresh();
+        idx
+    }
+
+    pub fn set_root(&mut self, new_root: PathBuf) {
+        self.canonical_root = fs::canonicalize(&new_root).unwrap_or_else(|_| new_root.clone());
+        self.root = new_root;
+        self.refresh();
+    }
+
+    pub fn refresh(&mut self) {
+        self.files.clear();
+        self.read_errors.clear();
+        let mut found = Vec::new();
+        collect_files(&self.canonical_root, &mut found, &mut self.read_errors);
+
+        for abs_path in found {
+            let rel = self.relative_str(&abs_path);
+            match fs::read_to_string(&abs_path) {
+                Ok(content) => {
+                    let parsed = parse_source(&abs_path, &content);
+                    self.files.insert(rel, (content, parsed));
+                }
+                Err(e) => {
+                    self.read_errors.push(format!("{}: {}", rel, e));
+                }
+            }
+        }
+    }
+
+    pub fn relative_str(&self, abs: &Path) -> String {
+        abs.strip_prefix(&self.canonical_root)
+            .or_else(|_| abs.strip_prefix(&self.root))
+            .unwrap_or(abs)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    pub fn resolve_safe(&self, input: &str) -> Result<PathBuf, String> {
+        let candidate = Path::new(input);
+        for comp in candidate.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err("Path traversal ('..') is forbidden".to_string());
+            }
+        }
+
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            self.canonical_root.join(candidate)
+        };
+
+        let resolved = if joined.exists() {
+            fs::canonicalize(&joined)
+                .map_err(|e| format!("Failed to canonicalize '{}': {}", input, e))?
+        } else {
+            let parent = joined
+                .parent()
+                .ok_or_else(|| "Invalid path with no parent directory".to_string())?;
+            let canon_parent = fs::canonicalize(parent)
+                .map_err(|e| format!("Parent directory does not exist for '{}': {}", input, e))?;
+            let fname = joined
+                .file_name()
+                .ok_or_else(|| "Invalid path with no file name".to_string())?;
+            canon_parent.join(fname)
+        };
+
+        if !resolved.starts_with(&self.canonical_root) {
+            return Err(format!(
+                "Security violation: '{}' resolves outside workspace root '{}'",
+                input,
+                self.canonical_root.display()
+            ));
+        }
+
+        Ok(resolved)
+    }
+
+    pub fn build_dependency_graph(&self) -> CodeGraph {
+        let mut stem_map: HashMap<String, Vec<String>> = HashMap::new();
+        for rel in self.files.keys() {
+            if let Some(stem) = Path::new(rel).file_stem().and_then(|s| s.to_str()) {
+                if !matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") {
+                    stem_map
+                        .entry(stem.to_ascii_lowercase())
+                        .or_default()
+                        .push(rel.clone());
+                }
+            }
+        }
+
+        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+        for (rel, (_, parsed)) in &self.files {
+            let mut targets = Vec::new();
+            let mut seen = HashSet::new();
+            for imp in &parsed.imports {
+                for seg in extract_import_segments(imp) {
+                    if let Some(candidates) = stem_map.get(&seg) {
+                        for cand in candidates {
+                            if cand != rel && seen.insert(cand.clone()) {
+                                targets.push(cand.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            adj.insert(rel.clone(), targets);
+        }
+
+        CodeGraph::from_adjacency(&adj)
+    }
+
+    pub fn context_items(&self) -> HashMap<String, ContextItemInput> {
+        self.files
+            .iter()
+            .map(|(rel, (content, parsed))| {
+                (
+                    rel.clone(),
+                    ContextItemInput {
+                        file: rel.clone(),
+                        full_content: content.clone(),
+                        compact_signatures: render_compact_signatures(parsed),
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+fn extract_import_segments(import_stmt: &str) -> Vec<String> {
+    import_stmt
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|s| s.len() >= 2)
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| {
+            !matches!(
+                s.as_str(),
+                "use" | "mod" | "pub" | "crate" | "super" | "self" | "import" | "from" | "as" | "include"
+            )
+        })
+        .collect()
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            errors.push(format!("{}: {}", dir.display(), e));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if !IGNORED_DIRS.contains(&name_str.as_ref()) && !name_str.starts_with('.') {
+                collect_files(&path, out, errors);
+            }
+        } else if ft.is_file() && SupportedLang::from_path(&path) != SupportedLang::Unknown {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_absolute_path_outside_workspace() {
+        let tmp = std::env::temp_dir().join("storm_ws_security_test");
+        let _ = fs::create_dir_all(&tmp);
+        let idx = WorkspaceIndex::new(tmp.clone());
+
+        let outside = std::env::temp_dir().join("outside_secret_file.rs");
+        assert!(idx.resolve_safe(&outside.display().to_string()).is_err());
+        assert!(idx.resolve_safe("../outside.rs").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

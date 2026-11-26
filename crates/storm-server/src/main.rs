@@ -1,0 +1,509 @@
+mod protocol;
+mod runner;
+mod workspace;
+
+use protocol::{
+    err_text, ok_json, prompt_definitions, resource_definitions, tool_definitions, JsonRpcRequest,
+    JsonRpcResponse,
+};
+use runner::run_command_with_timeout;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+use storm_ast::parse_source;
+use storm_editor::apply_transactional_replace;
+use storm_spectral::detect_jl_semantic_clones;
+use workspace::WorkspaceIndex;
+
+const MAX_OUTPUT_BYTES: usize = 60_000;
+
+fn cap_tool_result(mut result: Value) -> Value {
+    if let Some(content) = result.get_mut("content").and_then(|v| v.as_array_mut()) {
+        for item in content.iter_mut() {
+            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                if text.len() > MAX_OUTPUT_BYTES {
+                    let mut cut = MAX_OUTPUT_BYTES;
+                    while cut > 0 && !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    item["text"] = Value::String(format!(
+                        "{}\n\n...[TRUNCATED at {} / {} bytes. Use storm_pack_context or storm_read_slice to narrow scope.]",
+                        &text[..cut],
+                        cut,
+                        text.len()
+                    ));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Value {
+    match name {
+        "storm_workspace_map" => {
+            let mut langs: BTreeMap<String, usize> = BTreeMap::new();
+            let mut total_symbols = 0usize;
+            let mut total_errors = 0usize;
+
+            for (_, parsed) in index.files.values() {
+                *langs.entry(format!("{:?}", parsed.language)).or_insert(0) += 1;
+                total_symbols += parsed.symbols.len();
+                total_errors += parsed.syntax_errors.len();
+            }
+
+            ok_json(&json!({
+                "workspaceRoot": index.root.display().to_string(),
+                "indexedFiles": index.files.len(),
+                "totalAstSymbols": total_symbols,
+                "syntaxErrorCount": total_errors,
+                "readErrorCount": index.read_errors.len(),
+                "languages": langs
+            }))
+        }
+        "storm_pack_context" => {
+            let Some(target) = args.get("targetFile").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: targetFile");
+            };
+            let budget = args
+                .get("budgetTokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(256, 32_000) as usize;
+
+            let graph = index.build_dependency_graph();
+            let items = index.context_items();
+            let report = graph.pack_context(target, &items, budget);
+            ok_json(&report)
+        }
+        "storm_ast_symbols" => {
+            let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: filePath");
+            };
+            let abs = match index.resolve_safe(rel) {
+                Ok(p) => p,
+                Err(e) => return err_text(e),
+            };
+            match fs::read_to_string(&abs) {
+                Ok(code) => ok_json(&parse_source(&abs, &code)),
+                Err(e) => err_text(format!("Failed to read '{}': {}", rel, e)),
+            }
+        }
+        "storm_find_symbol" => {
+            let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: query");
+            };
+            let kind_filter = args.get("kind").and_then(|v| v.as_str());
+            let q_lower = query.to_ascii_lowercase();
+            let mut matches = Vec::new();
+
+            for (rel, (_, parsed)) in &index.files {
+                for sym in &parsed.symbols {
+                    if let Some(kf) = kind_filter {
+                        if sym.kind != kf {
+                            continue;
+                        }
+                    }
+                    if sym.name.to_ascii_lowercase().contains(&q_lower) {
+                        matches.push(json!({
+                            "file": rel,
+                            "name": sym.name,
+                            "kind": sym.kind,
+                            "startLine": sym.start_line,
+                            "endLine": sym.end_line,
+                            "signature": sym.signature
+                        }));
+                    }
+                }
+            }
+            matches.truncate(60);
+            ok_json(&json!({ "query": query, "count": matches.len(), "matches": matches }))
+        }
+        "storm_read_slice" => {
+            let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: filePath");
+            };
+            let start = args
+                .get("startLine")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let count = args
+                .get("lineCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120)
+                .clamp(1, 500) as usize;
+
+            let abs = match index.resolve_safe(rel) {
+                Ok(p) => p,
+                Err(e) => return err_text(e),
+            };
+            match fs::read_to_string(&abs) {
+                Ok(code) => {
+                    let lines: Vec<&str> = code.lines().collect();
+                    let total = lines.len();
+                    let end = (start + count - 1).min(total);
+                    let body = if start <= end {
+                        lines[(start - 1)..end]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| format!("{:4} | {}", start + i, l))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
+                    };
+                    ok_json(&json!({
+                        "file": rel,
+                        "startLine": start,
+                        "endLine": end,
+                        "totalLines": total,
+                        "content": body
+                    }))
+                }
+                Err(e) => err_text(format!("Failed to read '{}': {}", rel, e)),
+            }
+        }
+        "storm_edit_tx" => {
+            let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: filePath");
+            };
+            let Some(old_text) = args.get("oldText").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: oldText");
+            };
+            let Some(new_text) = args.get("newText").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: newText");
+            };
+            let verify = args
+                .get("verifySyntax")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let abs = match index.resolve_safe(rel) {
+                Ok(p) => p,
+                Err(e) => return err_text(e),
+            };
+            let res = apply_transactional_replace(&abs, old_text, new_text, verify);
+            if res.committed {
+                if let Ok(updated) = fs::read_to_string(&abs) {
+                    let parsed = parse_source(&abs, &updated);
+                    index.files.insert(rel.to_string(), (updated, parsed));
+                }
+                ok_json(&res)
+            } else {
+                json!({
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                    }]
+                })
+            }
+        }
+        "storm_verify_syntax" => {
+            if let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) {
+                let abs = match index.resolve_safe(rel) {
+                    Ok(p) => p,
+                    Err(e) => return err_text(e),
+                };
+                match fs::read_to_string(&abs) {
+                    Ok(code) => {
+                        let parsed = parse_source(&abs, &code);
+                        ok_json(&json!({
+                            "file": rel,
+                            "valid": parsed.syntax_errors.is_empty(),
+                            "errors": parsed.syntax_errors
+                        }))
+                    }
+                    Err(e) => err_text(format!("Failed to read '{}': {}", rel, e)),
+                }
+            } else {
+                index.refresh();
+                let mut broken = Vec::new();
+                for (rel, (_, parsed)) in &index.files {
+                    if !parsed.syntax_errors.is_empty() {
+                        broken.push(json!({
+                            "file": rel,
+                            "errors": parsed.syntax_errors
+                        }));
+                    }
+                }
+                ok_json(&json!({
+                    "filesChecked": index.files.len(),
+                    "valid": broken.is_empty(),
+                    "brokenFiles": broken
+                }))
+            }
+        }
+        "storm_spectral_audit" => {
+            let graph = index.build_dependency_graph();
+            ok_json(&graph.run_full_audit())
+        }
+        "storm_katz_risk" => {
+            let graph = index.build_dependency_graph();
+            ok_json(&graph.katz_centrality(100, 1e-7))
+        }
+        "storm_semantic_clones" => {
+            let threshold = args
+                .get("threshold")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.72)
+                .clamp(0.1, 0.99);
+            let max_pairs = args
+                .get("maxPairs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 100) as usize;
+            let docs: Vec<(String, String)> = index
+                .files
+                .iter()
+                .filter(|(_, (code, _))| code.len() >= 80)
+                .map(|(rel, (code, _))| (rel.clone(), code.clone()))
+                .collect();
+            ok_json(&detect_jl_semantic_clones(&docs, 64, threshold, max_pairs))
+        }
+        "storm_run_check" => {
+            let Some(preset) = args.get("preset").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: preset");
+            };
+            let timeout = Duration::from_secs(
+                args.get("timeoutSecs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(60)
+                    .clamp(5, 300),
+            );
+            let (prog, cmd_args): (&str, &[&str]) = match preset {
+                "cargo_check" => ("cargo", &["check", "--message-format=short"]),
+                "cargo_test" => ("cargo", &["test"]),
+                "dart_analyze" => ("dart", &["analyze"]),
+                "tsc" => ("npx", &["tsc", "--noEmit"]),
+                "pytest" => ("pytest", &["-q"]),
+                _ => return err_text(format!("Unsupported preset: '{}'", preset)),
+            };
+            match run_command_with_timeout(prog, cmd_args, &index.root, timeout) {
+                Ok(out) => ok_json(&json!({
+                    "preset": preset,
+                    "success": out.status.success(),
+                    "exitCode": out.status.code(),
+                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    "stderr": String::from_utf8_lossy(&out.stderr)
+                })),
+                Err(e) => err_text(format!("Check '{}' failed: {}", preset, e)),
+            }
+        }
+        "storm_set_workspace" => {
+            let Some(p) = args.get("path").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: path");
+            };
+            let new_root = PathBuf::from(p);
+            if !new_root.is_dir() {
+                return err_text(format!("Directory does not exist: '{}'", p));
+            }
+            index.set_root(new_root);
+            ok_json(&json!({
+                "workspaceRoot": index.root.display().to_string(),
+                "indexedFiles": index.files.len()
+            }))
+        }
+        other => err_text(format!("Unknown tool: '{}'", other)),
+    }
+}
+
+fn main() {
+    let root = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    eprintln!("[StormMCP] Indexing workspace: {}", root.display());
+    let mut index = WorkspaceIndex::new(root);
+    eprintln!(
+        "[StormMCP] Ready ({} files indexed via native Tree-Sitter)",
+        index.files.len()
+    );
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(req) => req,
+            Err(e) => {
+                let err_resp = JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(json!({ "code": -32700, "message": format!("Parse error: {}", e) })),
+                };
+                if let Ok(s) = serde_json::to_string(&err_resp) {
+                    let _ = writeln!(stdout, "{}", s);
+                    let _ = stdout.flush();
+                }
+                continue;
+            }
+        };
+
+        let req_id = request.id.unwrap_or(Value::Null);
+        let response = match request.method.as_str() {
+            "initialize" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {}
+                    },
+                    "serverInfo": {
+                        "name": "storm-mcp",
+                        "version": "0.1.1"
+                    }
+                })),
+                error: None,
+            }),
+            "notifications/initialized" => None,
+            "ping" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(json!({})),
+                error: None,
+            }),
+            "tools/list" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(tool_definitions()),
+                error: None,
+            }),
+            "tools/call" => {
+                let tool_name = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let tool_args = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let res = handle_tool_call(tool_name, &tool_args, &mut index);
+                Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: req_id,
+                    result: Some(cap_tool_result(res)),
+                    error: None,
+                })
+            }
+            "resources/list" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(resource_definitions()),
+                error: None,
+            }),
+            "resources/read" => {
+                let uri = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("uri"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if uri == "storm://workspace/summary" {
+                    let summary = json!({
+                        "workspaceRoot": index.root.display().to_string(),
+                        "indexedFiles": index.files.len()
+                    });
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req_id,
+                        result: Some(json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                            }]
+                        })),
+                        error: None,
+                    })
+                } else {
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req_id,
+                        result: None,
+                        error: Some(json!({ "code": -32002, "message": format!("Unknown resource: {}", uri) })),
+                    })
+                }
+            }
+            "prompts/list" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(prompt_definitions()),
+                error: None,
+            }),
+            "prompts/get" => {
+                let p_name = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if p_name == "storm_safe_refactor" {
+                    let target = request
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("targetFile"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("src/main.rs");
+                    let prompt = format!(
+                        "Safely refactor '{}' using StormMCP: (1) call storm_pack_context(targetFile='{}', budgetTokens=4000), (2) check storm_katz_risk for blast radius, (3) apply edits via storm_edit_tx (atomic Tree-Sitter rollback enabled), and (4) run storm_run_check to verify compilation.",
+                        target, target
+                    );
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req_id,
+                        result: Some(json!({
+                            "messages": [{
+                                "role": "user",
+                                "content": { "type": "text", "text": prompt }
+                            }]
+                        })),
+                        error: None,
+                    })
+                } else {
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req_id,
+                        result: None,
+                        error: Some(json!({ "code": -32602, "message": format!("Unknown prompt: {}", p_name) })),
+                    })
+                }
+            }
+            unknown => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: None,
+                error: Some(json!({ "code": -32601, "message": format!("Method not found: {}", unknown) })),
+            }),
+        };
+
+        if let Some(resp) = response {
+            if let Ok(serialized) = serde_json::to_string(&resp) {
+                let _ = writeln!(stdout, "{}", serialized);
+                let _ = stdout.flush();
+            }
+        }
+    }
+}
