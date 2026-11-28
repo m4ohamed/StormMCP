@@ -8,11 +8,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
-authors = ["Mohamed Ahmady <m4ohamed>"]
-description = "StormMCP: Spectral Graph, Native Tree-Sitter AST, and Atomic Multi-File Transactional Editing MCP Server"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use storm_ast::{parse_source, SyntaxIssue};
+use storm_ast::{find_unique_symbol, parse_source, SyntaxIssue};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxEditResult {
@@ -304,6 +304,96 @@ pub fn apply_transactional_batch(
     }
 }
 
+pub fn apply_symbol_replace(
+    path: &Path,
+    symbol_name: &str,
+    new_source: &str,
+    verify_syntax: bool,
+) -> TxEditResult {
+    let file_display = path.display().to_string();
+    let original = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            return TxEditResult {
+                committed: false,
+                rolled_back: false,
+                file: file_display,
+                message: format!("Failed to read target file: {}", e),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+            };
+        }
+    };
+
+    let lines_before = original.lines().count();
+    let sym = match find_unique_symbol(path, &original, symbol_name) {
+        Ok(s) => s,
+        Err(e) => {
+            return TxEditResult {
+                committed: false,
+                rolled_back: false,
+                file: file_display,
+                message: e,
+                syntax_errors: Vec::new(),
+                lines_before,
+                lines_after: lines_before,
+            };
+        }
+    };
+
+    let mut candidate = String::with_capacity(original.len() + new_source.len());
+    candidate.push_str(&original[..sym.start_byte]);
+    candidate.push_str(new_source);
+    candidate.push_str(&original[sym.end_byte..]);
+    let lines_after = candidate.lines().count();
+
+    if verify_syntax {
+        let before_errs = parse_source(path, &original).syntax_errors;
+        let after_errs = parse_source(path, &candidate).syntax_errors;
+        let newly_introduced = find_new_syntax_errors(&before_errs, &after_errs);
+        if !newly_introduced.is_empty() {
+            return TxEditResult {
+                committed: false,
+                rolled_back: true,
+                file: file_display,
+                message: format!(
+                    "ATOMIC ROLLBACK: Symbol '{}' replacement introduced {} new Tree-Sitter syntax error(s). Disk was NOT modified.",
+                    symbol_name,
+                    newly_introduced.len()
+                ),
+                syntax_errors: newly_introduced,
+                lines_before,
+                lines_after,
+            };
+        }
+    }
+
+    match atomic_write_file(path, candidate.as_bytes()) {
+        Ok(()) => TxEditResult {
+            committed: true,
+            rolled_back: false,
+            file: file_display,
+            message: format!(
+                "Symbol '{}' (L{}-L{}) replaced via Tree-Sitter byte span and committed atomically.",
+                symbol_name, sym.start_line, sym.end_line
+            ),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after,
+        },
+        Err(e) => TxEditResult {
+            committed: false,
+            rolled_back: true,
+            file: file_display,
+            message: format!("Atomic disk commit failed: {}", e),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after: lines_before,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +430,23 @@ mod tests {
 
         let _ = fs::remove_file(&f1);
         let _ = fs::remove_file(&f2);
+    }
+
+    #[test]
+    fn symbol_replace_updates_exact_ast_span_and_rolls_back_on_error() {
+        let f = std::env::temp_dir().join("storm_sym_replace.rs");
+        let orig = "pub fn greet() -> &'static str {\n    \"hi\"\n}\n";
+        fs::write(&f, orig).unwrap();
+
+        let bad = apply_symbol_replace(&f, "greet", "pub fn greet( { broken", true);
+        assert!(!bad.committed);
+        assert!(bad.rolled_back);
+        assert_eq!(fs::read_to_string(&f).unwrap(), orig);
+
+        let ok = apply_symbol_replace(&f, "greet", "pub fn greet() -> &'static str { \"hello\" }", true);
+        assert!(ok.committed);
+        assert!(fs::read_to_string(&f).unwrap().contains("hello"));
+
+        let _ = fs::remove_file(&f);
     }
 }

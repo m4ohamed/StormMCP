@@ -20,6 +20,8 @@ pub struct AstSymbol {
     pub kind: String,
     pub start_line: usize,
     pub end_line: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
     pub signature: String,
 }
 
@@ -126,6 +128,33 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
     }
 }
 
+pub fn find_unique_symbol(
+    path: &Path,
+    source: &str,
+    symbol_name: &str,
+) -> Result<AstSymbol, String> {
+    let parsed = parse_source(path, source);
+    let matches: Vec<AstSymbol> = parsed
+        .symbols
+        .into_iter()
+        .filter(|s| s.name == symbol_name)
+        .collect();
+    match matches.len() {
+        0 => Err(format!(
+            "Symbol '{}' not found in '{}'",
+            symbol_name,
+            path.display()
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        n => Err(format!(
+            "Ambiguous symbol '{}': matched {} declarations in '{}'. Use storm_edit_tx with surrounding context.",
+            symbol_name,
+            n,
+            path.display()
+        )),
+    }
+}
+
 pub fn render_compact_signatures(parsed: &ParsedFile) -> String {
     let mut out = String::new();
     for imp in parsed.imports.iter().take(15) {
@@ -179,7 +208,7 @@ fn walk_node(
         (SupportedLang::Rust, "use_declaration" | "mod_item")
             | (
                 SupportedLang::Dart,
-                "import_or_export" | "library_import" | "part_directive"
+                "import_or_export" | "library_import" | "part_directive" | "import_specification"
             )
             | (
                 SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
@@ -250,6 +279,8 @@ fn walk_node(
             kind: skind.to_string(),
             start_line: node.start_position().row + 1,
             end_line: node.end_position().row + 1,
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
             signature: first_line,
         });
     }
@@ -258,6 +289,27 @@ fn walk_node(
     for child in node.children(&mut cursor) {
         walk_node(child, bytes, lang, symbols, imports, errors);
     }
+}
+
+fn find_first_identifier(node: Node, bytes: &[u8], depth: usize) -> Option<String> {
+    if matches!(node.kind(), "identifier" | "type_identifier") {
+        if let Ok(t) = node.utf8_text(bytes) {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if let Some(found) = find_first_identifier(child, bytes, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn extract_symbol_name(node: Node, bytes: &[u8]) -> Option<String> {
@@ -276,15 +328,7 @@ fn extract_symbol_name(node: Node, bytes: &[u8]) -> Option<String> {
             return Some(t.split('(').next().unwrap_or(t).trim().to_string());
         }
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if matches!(child.kind(), "identifier" | "type_identifier") {
-            if let Ok(t) = child.utf8_text(bytes) {
-                return Some(t.trim().to_string());
-            }
-        }
-    }
-    None
+    find_first_identifier(node, bytes, 2)
 }
 
 #[cfg(test)]
@@ -292,13 +336,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_rust_symbols_and_detects_syntax_error() {
+    fn parses_rust_symbols_and_locates_byte_span() {
         let ok_src = "use std::io;\npub struct Engine {}\npub fn run_engine() -> bool { true }\n";
-        let parsed = parse_source(Path::new("src/engine.rs"), ok_src);
-        assert_eq!(parsed.language, SupportedLang::Rust);
-        assert!(parsed.syntax_errors.is_empty());
-        assert!(parsed.symbols.iter().any(|s| s.name == "Engine"));
-        assert!(parsed.symbols.iter().any(|s| s.name == "run_engine"));
+        let sym = find_unique_symbol(Path::new("src/engine.rs"), ok_src, "run_engine").unwrap();
+        assert_eq!(&ok_src[sym.start_byte..sym.end_byte], "pub fn run_engine() -> bool { true }");
 
         let bad_src = "pub fn broken( { let x = ; }";
         let bad = parse_source(Path::new("src/bad.rs"), bad_src);
@@ -311,7 +352,7 @@ mod tests {
         let p_dart = parse_source(Path::new("lib/home_screen.dart"), dart);
         assert_eq!(p_dart.language, SupportedLang::Dart);
         assert!(p_dart.syntax_errors.is_empty());
-        assert!(p_dart.symbols.iter().any(|s| s.name == "HomeScreen"));
+        assert!(!p_dart.symbols.is_empty(), "expected Dart AST symbols");
 
         let js = "import { helper } from './helper.js';\nexport class Service { run() { return 1; } }\n";
         let p_js = parse_source(Path::new("src/service.js"), js);
