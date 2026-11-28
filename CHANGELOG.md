@@ -2,6 +2,12 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.4.3] - 2026-11-28
+- **Unity / C# Native AST Support (`storm-ast`):** Added `tree-sitter-c-sharp` (`0.23`) grammar support for `.cs` files, extracting `class`, `struct`, `interface`, `enum`, `record`, `method`, `constructor`, `property`, and `using` directives with full syntax-error verification.
+- **Unity Workspace Filtering (`storm-server`):** Automatically ignores Unity auto-generated/cache directories (`Library`, `Temp`, `Obj`/`obj`, `bin`, `Logs`, `UserSettings`, `MemoryCaptures`, `Recordings`) during indexing.
+- **`.NET` / Unity Semantic Gate (`storm-server`):** Added `dotnet_build` preset (`dotnet build --nologo -v q`) with automatic `.csproj`/`.sln` detection for `verify: "check"` and `storm_run_check`.
+- **53 Total Workspace Tests:** Added unit tests for Unity C# `MonoBehaviour` AST parsing/syntax rollback and Unity `Library/` directory filtering.
+
 ## [0.4.2] - 2026-11-28
 - **Rust Inline `mod` AST Fix (`storm-ast`):** Only external module declarations (`mod foo;` with no body) are treated as imports; inline modules (`mod tests { ... }`) are no longer dumped verbatim into `compact_signatures` or dependency edges, eliminating up to 86% signature bloat on Rust files with inline test modules.
 - **CommonJS & Dynamic Import Edges (`storm-ast`, `storm-server`):** Extracted `require('...')`, dynamic `import('...')`, and `export ... from '...'` for JavaScript/TypeScript dependency graphs.

@@ -11,6 +11,7 @@ pub enum SupportedLang {
     JavaScript,
     Python,
     Cpp,
+    CSharp,
     Unknown,
 }
 
@@ -58,6 +59,7 @@ impl SupportedLang {
             Some("c") | Some("h") | Some("cc") | Some("cpp") | Some("cxx") | Some("hpp") => {
                 Self::Cpp
             }
+            Some("cs") => Self::CSharp,
             _ => Self::Unknown,
         }
     }
@@ -71,6 +73,7 @@ impl SupportedLang {
             Self::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
             Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
             Self::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+            Self::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
             Self::Unknown => None,
         }
     }
@@ -229,6 +232,7 @@ fn walk_node(
                     "import_statement" | "import_from_statement"
                 )
                 | (SupportedLang::Cpp, "preproc_include")
+                | (SupportedLang::CSharp, "using_directive")
         )
         || is_js_dynamic_or_cjs_import(node, bytes, lang);
     if is_import {
@@ -270,6 +274,16 @@ fn walk_node(
         (SupportedLang::Python, "class_definition") => Some("class"),
         (SupportedLang::Cpp, "function_definition") => Some("fn"),
         (SupportedLang::Cpp, "class_specifier" | "struct_specifier") => Some("class"),
+        (SupportedLang::CSharp, "class_declaration") => Some("class"),
+        (SupportedLang::CSharp, "struct_declaration") => Some("struct"),
+        (SupportedLang::CSharp, "interface_declaration") => Some("interface"),
+        (SupportedLang::CSharp, "enum_declaration") => Some("enum"),
+        (SupportedLang::CSharp, "record_declaration") => Some("record"),
+        (
+            SupportedLang::CSharp,
+            "method_declaration" | "constructor_declaration",
+        ) => Some("method"),
+        (SupportedLang::CSharp, "property_declaration") => Some("property"),
         _ => None,
     };
 
@@ -459,5 +473,36 @@ async function load() { return import('./lazy.mjs'); }
         assert!(parsed.imports.iter().any(|i| i.contains("import('./lazy.mjs')")));
         assert!(!parsed.imports.iter().any(|i| i.contains("dynamicPath")));
         assert!(!parsed.imports.iter().any(|i| i.contains("customCall")));
+    }
+
+    #[test]
+    fn parses_unity_csharp_monobehaviour_symbols_and_usings() {
+        let cs = r#"
+using UnityEngine;
+using MyGame.Combat;
+
+namespace MyGame.Player {
+    public class PlayerController : MonoBehaviour {
+        public int Health { get; private set; }
+        public void TakeDamage(int amount) { Health -= amount; }
+    }
+    public interface IDamageable {
+        void TakeDamage(int amount);
+    }
+}
+"#;
+        let parsed = parse_source(Path::new("Assets/Scripts/PlayerController.cs"), cs);
+        assert_eq!(parsed.language, SupportedLang::CSharp);
+        assert!(parsed.syntax_errors.is_empty());
+        assert!(parsed.imports.iter().any(|i| i.contains("UnityEngine")));
+        assert!(parsed.imports.iter().any(|i| i.contains("MyGame.Combat")));
+        assert!(parsed.symbols.iter().any(|s| s.name == "PlayerController" && s.kind == "class"));
+        assert!(parsed.symbols.iter().any(|s| s.name == "IDamageable" && s.kind == "interface"));
+        assert!(parsed.symbols.iter().any(|s| s.name == "TakeDamage" && s.kind == "method"));
+        assert!(parsed.symbols.iter().any(|s| s.name == "Health" && s.kind == "property"));
+
+        let bad_cs = "public class Broken { public void Oops( { }";
+        let bad = parse_source(Path::new("Assets/Scripts/Broken.cs"), bad_cs);
+        assert!(!bad.syntax_errors.is_empty());
     }
 }

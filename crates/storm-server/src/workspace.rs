@@ -16,6 +16,15 @@ const IGNORED_DIRS: &[&str] = &[
     "__pycache__",
     ".idea",
     ".vscode",
+    "Library",
+    "Temp",
+    "Obj",
+    "obj",
+    "bin",
+    "Logs",
+    "UserSettings",
+    "MemoryCaptures",
+    "Recordings",
 ];
 
 pub struct WorkspaceIndex {
@@ -249,6 +258,9 @@ fn extract_import_segments(import_stmt: &str) -> Vec<String> {
                     | "dart"
                     | "export"
                     | "require"
+                    | "using"
+                    | "static"
+                    | "global"
             )
         })
         .collect()
@@ -325,6 +337,30 @@ mod tests {
             "expected CommonJS require() edges, got {}",
             graph.edge_count()
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ignores_unity_library_dir_and_indexes_csharp_scripts() {
+        let tmp = std::env::temp_dir().join("storm_ws_unity_csharp_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Assets/Scripts")).unwrap();
+        fs::create_dir_all(tmp.join("Library/PackageCache")).unwrap();
+        fs::write(
+            tmp.join("Assets/Scripts/PlayerController.cs"),
+            "using UnityEngine;\npublic class PlayerController : MonoBehaviour { void Start() {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("Library/PackageCache/Generated.cs"),
+            "public class IgnoredCache {}\n",
+        )
+        .unwrap();
+
+        let idx = WorkspaceIndex::new(tmp.clone());
+        assert!(idx.files.contains_key("Assets/Scripts/PlayerController.cs"));
+        assert!(!idx.files.contains_key("Library/PackageCache/Generated.cs"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

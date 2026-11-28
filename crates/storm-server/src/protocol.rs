@@ -63,7 +63,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_workspace_map",
                 "annotations": ro_local,
-                "description": "Compact overview of indexed files, detected languages (Rust, Dart, TS/TSX, JS, Python, C/C++), symbol counts, read errors, and syntax health across the workspace.",
+                "description": "Compact overview of indexed files, detected languages (Rust, Dart, TS/TSX, JS, Python, C/C++, C#/Unity), symbol counts, read errors, and syntax health across the workspace.",
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
@@ -132,7 +132,7 @@ pub fn tool_definitions() -> Value {
                         "oldText": { "type": "string", "description": "Exact unique snippet to replace" },
                         "newText": { "type": "string", "description": "Replacement snippet" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (Tree-Sitter AST, default), 'check' (AST + compiler/type-checker rollback gate), or 'none'" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
                         "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
                     },
@@ -150,7 +150,7 @@ pub fn tool_definitions() -> Value {
                         "symbolName": { "type": "string", "description": "Exact symbol name to replace" },
                         "newSource": { "type": "string", "description": "Complete replacement source for that symbol" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check' (AST + compiler rollback gate), or 'none'" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
                         "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
                     },
@@ -189,7 +189,7 @@ pub fn tool_definitions() -> Value {
                             }
                         },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check' (AST + compiler rollback gate), or 'none'" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
                         "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
                     },
@@ -245,11 +245,11 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_run_check",
                 "annotations": ro_local,
-                "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `dart`, `tsc`, `pytest`) with 1 MiB output bounds.",
+                "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `dart`, `tsc`, `pytest`, `dotnet`) with 1 MiB output bounds.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "preset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest"] },
+                        "preset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"] },
                         "timeoutSecs": { "type": "integer", "description": "Hard wall-clock timeout in seconds (default: 60)" }
                     },
                     "required": ["preset"]

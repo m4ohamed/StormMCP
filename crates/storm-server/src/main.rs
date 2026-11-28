@@ -60,6 +60,7 @@ fn preset_command(preset: &str) -> Option<(&'static str, &'static [&'static str]
         "dart_analyze" => Some(("dart", &["analyze"])),
         "tsc" => Some(("npx", &["tsc", "--noEmit"])),
         "pytest" => Some(("pytest", &["-q"])),
+        "dotnet_build" => Some(("dotnet", &["build", "--nologo", "-v", "q"])),
         _ => None,
     }
 }
@@ -73,9 +74,24 @@ fn detect_check_preset(root: &Path) -> Option<&'static str> {
         Some("tsc")
     } else if root.join("pyproject.toml").is_file() || root.join("pytest.ini").is_file() {
         Some("pytest")
+    } else if has_dotnet_project(root) {
+        Some("dotnet_build")
     } else {
         None
     }
+}
+
+fn has_dotnet_project(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("csproj") || ext.eq_ignore_ascii_case("sln"))
+            .unwrap_or(false)
+    })
 }
 
 fn run_semantic_gate(root: &Path, args: &Value) -> Result<String, String> {

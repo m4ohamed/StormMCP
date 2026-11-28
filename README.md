@@ -1,15 +1,15 @@
-# StormMCP (`v0.4.2`)
+# StormMCP (`v0.4.3`)
 
 [![CI & Release](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 
-**StormMCP** is a clean-slate Rust MCP (`2025-03-26`) server that gives AI coding agents (Claude Code, Gemini CLI, Cursor, Windsurf, Codex) native **Tree-Sitter AST** parsing across 6 languages, **Spectral Graph & Budget-Bounded Context Packing**, and **All-or-Nothing Atomic Transactional Editing**.
+**StormMCP** is a clean-slate Rust MCP (`2025-03-26`) server that gives AI coding agents (Claude Code, Gemini CLI, Cursor, Windsurf, Codex) native **Tree-Sitter AST** parsing across 7 languages (Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, C/C++, and C#/Unity), **Spectral Graph & Budget-Bounded Context Packing**, and **All-or-Nothing Atomic Transactional Editing**.
 
 ## Two-Tier Safety Model
 
 StormMCP separates fast syntax safety from compiler/type-level verification:
 
 1. **Tier 1 — Sub-millisecond Tree-Sitter AST Guard (built into all edit tools):** `storm_edit_tx`, `storm_edit_batch`, and `storm_edit_symbol` parse the candidate edit in memory and compare syntax-error multisets before touching disk. Any newly introduced syntax error triggers an automatic atomic rollback (0 bytes modified). Valid edits commit via sibling temp file + `sync_all()` + `fs::rename`.
-2. **Tier 2 — Automatic Semantic Rollback Gate (`verify: "check"` & `storm_undo`):** Pass `verify: "check"` to `storm_edit_tx`, `storm_edit_symbol`, or `storm_edit_batch` to run the auto-detected compiler/type-checker (`cargo check`, `dart analyze`, `tsc`, `pytest`) with a bounded timeout and **automatically roll back all modified files** if compilation fails. Every committed edit also receives a `tx_id` that can be reverted atomically via `storm_undo`.
+2. **Tier 2 — Automatic Semantic Rollback Gate (`verify: "check"` & `storm_undo`):** Pass `verify: "check"` to `storm_edit_tx`, `storm_edit_symbol`, or `storm_edit_batch` to run the auto-detected compiler/type-checker (`cargo check`, `dart analyze`, `tsc`, `pytest`, `dotnet build`) with a bounded timeout and **automatically roll back all modified files** if compilation fails. Every committed edit also receives a `tx_id` that can be reverted atomically via `storm_undo`.
 
 ## Reproducible Benchmarks & Context Eval
 
@@ -63,8 +63,8 @@ are known. Both find every related file (recall 1.00); `storm_pack_context` prev
 
 ## Architecture (4 Workspace Crates)
 
-- `crates/storm-ast` — Native **Tree-Sitter** (`0.26`) AST parser supporting **Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, and C/C++** with exact `start_byte`/`end_byte` spans and unique symbol lookup.
-- `crates/storm-spectral` — Zero-dependency graph & matrix engine (`pack_context`, `pack_context_multi_seed`, `personalized_pagerank_multi`, `hits`, `fiedler_spectral_partition`, `katz_centrality`, `detect_jl_semantic_clones`, `shannon_coupling_entropy`).
+- `crates/storm-ast` — Native **Tree-Sitter** (`0.26`) AST parser supporting **Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, C/C++, and C#/Unity** with exact `start_byte`/`end_byte` spans and unique symbol lookup.
+- `crates/storm-spectral` — Zero-dependency graph & matrix engine (`pack_context`, `pack_context_multi_seed`, `pack_context_hop1`, `personalized_pagerank_multi`, `hits`, `fiedler_spectral_partition`, `katz_centrality`, `detect_jl_semantic_clones`, `shannon_coupling_entropy`).
 - `crates/storm-editor` — All-or-Nothing transactional editor (`storm_edit_tx`, `storm_edit_batch`, `storm_edit_symbol`) with Tree-Sitter error diffing, session `EditJournal` (`storm_undo`), and atomic disk commits.
 - `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **16 tools**, canonicalized symlink-safe path confinement, incremental `(mtime, size, hash)` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` for protocol and resources/prompts, `crates/storm-server/tests/mcp_integration.rs` for edit, rollback, semantic gate, undo, batch and path-escape cases).
 
