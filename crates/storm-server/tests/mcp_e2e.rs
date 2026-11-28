@@ -246,8 +246,8 @@ fn e2e_edit_batch_all_or_nothing_rollback_protects_all_files() {
             "storm_edit_batch",
             json!({
                 "edits": [
-                    { "filePath": "src/a.rs", "oldText": "1", "newText": "100" },
-                    { "filePath": "src/b.rs", "oldText": "2", "newText": ";;; {{{ broken" }
+                    { "filePath": "src/a.rs", "oldText": "{ 1 }", "newText": "{ 100 }" },
+                    { "filePath": "src/b.rs", "oldText": "{ 2 }", "newText": "{ ;;; {{{ broken" }
                 ],
                 "verifySyntax": true
             }),
@@ -269,8 +269,8 @@ fn e2e_edit_batch_all_or_nothing_rollback_protects_all_files() {
             "storm_edit_batch",
             json!({
                 "edits": [
-                    { "filePath": "src/a.rs", "oldText": "1", "newText": "100" },
-                    { "filePath": "src/b.rs", "oldText": "2", "newText": "200" }
+                    { "filePath": "src/a.rs", "oldText": "{ 1 }", "newText": "{ 100 }" },
+                    { "filePath": "src/b.rs", "oldText": "{ 2 }", "newText": "{ 200 }" }
                 ],
                 "verifySyntax": true
             }),
