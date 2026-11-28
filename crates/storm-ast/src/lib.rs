@@ -18,6 +18,7 @@ pub enum SupportedLang {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AstSymbol {
     pub name: String,
+    pub qualified_name: String,
     pub kind: String,
     pub start_line: usize,
     pub end_line: usize,
@@ -77,6 +78,13 @@ impl SupportedLang {
             Self::Unknown => None,
         }
     }
+
+    fn scope_separator(self) -> &'static str {
+        match self {
+            Self::Rust | Self::Cpp => "::",
+            _ => ".",
+        }
+    }
 }
 
 pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
@@ -118,11 +126,13 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
     let mut syntax_errors = Vec::new();
+    let mut scope_stack = Vec::new();
 
     walk_node(
         tree.root_node(),
         bytes,
         lang,
+        &mut scope_stack,
         &mut symbols,
         &mut imports,
         &mut syntax_errors,
@@ -141,12 +151,73 @@ pub fn find_unique_symbol(
     source: &str,
     symbol_name: &str,
 ) -> Result<AstSymbol, String> {
+    find_symbol_resolved(path, source, symbol_name, None, None)
+}
+
+/// Resolves a symbol by plain name or qualified path (`Class.Method`, `Namespace.Class.Method`,
+/// `MyStruct::method`), optionally disambiguating overloads or duplicates via `kind_filter`
+/// and 1-indexed `line_hint`.
+pub fn find_symbol_resolved(
+    path: &Path,
+    source: &str,
+    symbol_name: &str,
+    kind_filter: Option<&str>,
+    line_hint: Option<usize>,
+) -> Result<AstSymbol, String> {
     let parsed = parse_source(path, source);
-    let matches: Vec<AstSymbol> = parsed
+    let query_norm = normalize_qualified_path(symbol_name);
+    let is_qualified_query = query_norm.contains('.');
+
+    let base_candidates: Vec<AstSymbol> = parsed
         .symbols
         .into_iter()
-        .filter(|s| s.name == symbol_name)
+        .filter(|s| kind_filter.map(|k| s.kind == k).unwrap_or(true))
         .collect();
+
+    let mut matches: Vec<AstSymbol> = if is_qualified_query {
+        let exact: Vec<AstSymbol> = base_candidates
+            .iter()
+            .filter(|s| normalize_qualified_path(&s.qualified_name) == query_norm)
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            exact
+        } else {
+            let suffix = format!(".{}", query_norm);
+            base_candidates
+                .into_iter()
+                .filter(|s| normalize_qualified_path(&s.qualified_name).ends_with(&suffix))
+                .collect()
+        }
+    } else {
+        base_candidates
+            .into_iter()
+            .filter(|s| s.name == symbol_name)
+            .collect()
+    };
+
+    if matches.len() > 1 {
+        if let Some(hint) = line_hint {
+            let containing: Vec<AstSymbol> = matches
+                .iter()
+                .filter(|s| hint >= s.start_line && hint <= s.end_line)
+                .cloned()
+                .collect();
+            if containing.len() == 1 {
+                matches = containing;
+            } else {
+                let near: Vec<AstSymbol> = matches
+                    .iter()
+                    .filter(|s| s.start_line.abs_diff(hint) <= 2)
+                    .cloned()
+                    .collect();
+                if near.len() == 1 {
+                    matches = near;
+                }
+            }
+        }
+    }
+
     match matches.len() {
         0 => Err(format!(
             "Symbol '{}' not found in '{}'",
@@ -154,13 +225,25 @@ pub fn find_unique_symbol(
             path.display()
         )),
         1 => Ok(matches.into_iter().next().unwrap()),
-        n => Err(format!(
-            "Ambiguous symbol '{}': matched {} declarations in '{}'. Use storm_edit_tx with surrounding context.",
-            symbol_name,
-            n,
-            path.display()
-        )),
+        n => {
+            let hints: Vec<String> = matches
+                .iter()
+                .take(5)
+                .map(|s| format!("{} ({} L{})", s.qualified_name, s.kind, s.start_line))
+                .collect();
+            Err(format!(
+                "Ambiguous symbol '{}': matched {} declarations in '{}' [{}]. Pass a qualified path (e.g. 'Class.Method' or 'Struct::fn'), 'symbolKind', or 'lineHint'.",
+                symbol_name,
+                n,
+                path.display(),
+                hints.join(", ")
+            ))
+        }
     }
+}
+
+fn normalize_qualified_path(raw: &str) -> String {
+    raw.trim().replace("::", ".")
 }
 
 pub fn render_compact_signatures(parsed: &ParsedFile) -> String {
@@ -178,10 +261,60 @@ pub fn render_compact_signatures(parsed: &ParsedFile) -> String {
     out
 }
 
+fn scope_container_name(node: Node, bytes: &[u8], lang: SupportedLang) -> Option<String> {
+    let kind = node.kind();
+    let is_container = match (lang, kind) {
+        (SupportedLang::Rust, "mod_item") => node.child_by_field_name("body").is_some(),
+        (
+            SupportedLang::Rust,
+            "struct_item" | "enum_item" | "trait_item" | "impl_item",
+        ) => true,
+        (
+            SupportedLang::CSharp,
+            "namespace_declaration"
+            | "file_scoped_namespace_declaration"
+            | "class_declaration"
+            | "struct_declaration"
+            | "interface_declaration"
+            | "record_declaration"
+            | "enum_declaration",
+        ) => true,
+        (
+            SupportedLang::Dart,
+            "class_definition"
+            | "class_declaration"
+            | "mixin_declaration"
+            | "extension_declaration",
+        ) => true,
+        (
+            SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
+            "class_declaration" | "interface_declaration",
+        ) => true,
+        (SupportedLang::Python, "class_definition") => true,
+        (
+            SupportedLang::Cpp,
+            "namespace_definition" | "class_specifier" | "struct_specifier",
+        ) => true,
+        _ => false,
+    };
+    if !is_container {
+        return None;
+    }
+    let raw = extract_symbol_name(node, bytes)?;
+    // Strip generic parameters (e.g. `MyStruct<T>` -> `MyStruct`) for clean qualified paths.
+    let cleaned = raw.split('<').next().unwrap_or(&raw).trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
 fn walk_node(
     node: Node,
     bytes: &[u8],
     lang: SupportedLang,
+    scope_stack: &mut Vec<String>,
     symbols: &mut Vec<AstSymbol>,
     imports: &mut Vec<String>,
     errors: &mut Vec<SyntaxIssue>,
@@ -289,9 +422,16 @@ fn walk_node(
 
     if let Some(skind) = symbol_kind {
         let name = extract_symbol_name(node, bytes).unwrap_or_else(|| "<anonymous>".to_string());
+        let sep = lang.scope_separator();
+        let qualified_name = if scope_stack.is_empty() {
+            name.clone()
+        } else {
+            format!("{}{}{}", scope_stack.join(sep), sep, name)
+        };
         let signature = extract_structural_signature(node, bytes);
         symbols.push(AstSymbol {
             name,
+            qualified_name,
             kind: skind.to_string(),
             start_line: node.start_position().row + 1,
             end_line: node.end_position().row + 1,
@@ -301,9 +441,18 @@ fn walk_node(
         });
     }
 
+    let pushed_scope = scope_container_name(node, bytes, lang);
+    if let Some(ref scope) = pushed_scope {
+        scope_stack.push(scope.clone());
+    }
+
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_node(child, bytes, lang, symbols, imports, errors);
+        walk_node(child, bytes, lang, scope_stack, symbols, imports, errors);
+    }
+
+    if pushed_scope.is_some() {
+        scope_stack.pop();
     }
 }
 
@@ -647,5 +796,47 @@ public class PlayerController :
         assert!(py_sym.signature.contains("beta: float"), "{}", py_sym.signature);
         assert!(py_sym.signature.contains("-> float"), "{}", py_sym.signature);
         assert!(!py_sym.signature.contains("body_only"), "{}", py_sym.signature);
+    }
+
+    #[test]
+    fn resolves_qualified_symbol_paths_and_csharp_overloads_via_line_hint() {
+        let cs = r#"
+namespace MyGame {
+    public class PlayerController {
+        public void Update() { int a = 1; }
+        public void TakeDamage(int amount) { int x = amount; }
+        public void TakeDamage(float amount) { float y = amount; }
+    }
+    public class EnemyController {
+        public void Update() { int b = 2; }
+    }
+}
+"#;
+        let path = Path::new("Assets/Scripts/Controllers.cs");
+        // Plain `Update` is ambiguous across PlayerController and EnemyController.
+        assert!(find_unique_symbol(path, cs, "Update").is_err());
+
+        // Qualified path resolves uniquely (both short and full namespace form).
+        let player_upd =
+            find_symbol_resolved(path, cs, "PlayerController.Update", None, None).unwrap();
+        assert_eq!(player_upd.qualified_name, "MyGame.PlayerController.Update");
+        assert!(cs[player_upd.start_byte..player_upd.end_byte].contains("int a = 1"));
+
+        let enemy_upd =
+            find_symbol_resolved(path, cs, "MyGame.EnemyController.Update", None, None).unwrap();
+        assert!(cs[enemy_upd.start_byte..enemy_upd.end_byte].contains("int b = 2"));
+
+        // Overloaded C# methods disambiguated by `line_hint`.
+        let float_overload =
+            find_symbol_resolved(path, cs, "PlayerController.TakeDamage", Some("method"), Some(6))
+                .unwrap();
+        assert!(cs[float_overload.start_byte..float_overload.end_byte].contains("float amount"));
+
+        // Rust `Struct::method` qualified path.
+        let rs = "pub struct Alpha;\nimpl Alpha {\n    pub fn run(&self) -> i32 { 1 }\n}\npub struct Beta;\nimpl Beta {\n    pub fn run(&self) -> i32 { 2 }\n}\n";
+        let beta_run =
+            find_symbol_resolved(Path::new("src/lib.rs"), rs, "Beta::run", None, None).unwrap();
+        assert_eq!(beta_run.qualified_name, "Beta::run");
+        assert!(rs[beta_run.start_byte..beta_run.end_byte].contains("{ 2 }"));
     }
 }

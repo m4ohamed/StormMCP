@@ -1,4 +1,4 @@
-# StormMCP (`v0.6.0`)
+# StormMCP (`v0.7.0`)
 
 [![CI & Release](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 
@@ -66,15 +66,15 @@ are known. Both find every related file (recall 1.00); `storm_pack_context` prev
 - `crates/storm-ast` — Native **Tree-Sitter** (`0.26`) AST parser supporting **Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, C/C++, and C#/Unity** with exact `start_byte`/`end_byte` spans and unique symbol lookup.
 - `crates/storm-spectral` — Zero-dependency graph & matrix engine (`pack_context`, `pack_context_multi_seed`, `pack_context_hop1`, `personalized_pagerank_multi`, `hits`, `fiedler_spectral_partition`, `katz_centrality`, `detect_jl_semantic_clones`, `shannon_coupling_entropy`).
 - `crates/storm-editor` — All-or-Nothing transactional editor (`storm_edit_tx`, `storm_edit_batch`, `storm_edit_symbol`) with Tree-Sitter error diffing, session `EditJournal` (`storm_undo`), and atomic disk commits.
-- `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **17 tools**, canonicalized symlink-safe path confinement, incremental `(mtime, size, hash)` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` for protocol and resources/prompts, `crates/storm-server/tests/mcp_integration.rs` for edit, rollback, semantic gate, undo, batch and path-escape cases).
+- `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **20 tools**, canonicalized symlink-safe path confinement, incremental `(mtime, size, hash)` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` for protocol and resources/prompts, `crates/storm-server/tests/mcp_integration.rs` for edit, rollback, semantic gate, undo, batch and path-escape cases).
 
-## 17 MCP Tools
+## 20 MCP Tools
 
 | Category | Tools |
 | --- | --- |
 | **Navigation & AST** | `storm_workspace_map`, `storm_ast_symbols`, `storm_find_symbol`, `storm_search_code`, `storm_read_slice`, `storm_set_workspace` |
 | **Context Packing** | `storm_pack_context`, `storm_git_context_pack` |
-| **Atomic Editing & Verification** | `storm_edit_tx`, `storm_edit_symbol`, `storm_edit_batch`, `storm_undo`, `storm_verify_syntax`, `storm_run_check` |
+| **Atomic Editing & Verification** | `storm_edit_tx`, `storm_edit_symbol`, `storm_edit_batch`, `storm_create_file`, `storm_delete_file`, `storm_rename_file`, `storm_undo`, `storm_verify_syntax`, `storm_run_check` |
 | **Graph & Code Audits** | `storm_spectral_audit`, `storm_katz_risk`, `storm_semantic_clones` |
 
 ## Quick Setup

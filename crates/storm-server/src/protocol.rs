@@ -86,7 +86,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_ast_symbols",
                 "annotations": ro_local,
-                "description": "Extracts native Tree-Sitter AST symbols, multiline structural signatures, line ranges, byte spans, imports, and syntax errors for a file.",
+                "description": "Extracts native Tree-Sitter AST symbols, qualified symbol paths, multiline structural signatures, line ranges, byte spans, imports, and syntax errors for a file.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -98,11 +98,11 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_find_symbol",
                 "annotations": ro_local,
-                "description": "Searches native Tree-Sitter AST symbols across all indexed files by substring or exact name.",
+                "description": "Searches native Tree-Sitter AST symbols across all indexed files by substring, plain name, or qualified path.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Symbol name or substring to match" },
+                        "query": { "type": "string", "description": "Symbol name, qualified path, or substring to match" },
                         "kind": { "type": "string", "description": "Optional kind filter (fn, struct, enum, trait, impl, class, mixin, extension, interface, method, def, property, record)" }
                     },
                     "required": ["query"]
@@ -146,7 +146,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_edit_tx",
                 "annotations": write_tx,
-                "description": "Transactional AST & Compiler-Gated Single-File Editor: supports `verify` (`syntax`, `check`, or `none`), records an undoable `tx_id`, and rolls back atomically on syntax or compiler failure.",
+                "description": "Transactional AST & Compiler-Gated Single-File Editor: supports `verify` (`syntax`, `check`, or `none`), `dryRun` unified-diff preview, records an undoable `tx_id`, and rolls back atomically on syntax or compiler failure.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -156,7 +156,8 @@ pub fn tool_definitions() -> Value {
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (Tree-Sitter AST, default), 'check' (AST + compiler/type-checker rollback gate), or 'none'" },
                         "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
-                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
+                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" },
+                        "dryRun": { "type": "boolean", "description": "Validate and return a unified diff preview without writing to disk or recording an undo entry (default: false)" }
                     },
                     "required": ["filePath", "oldText", "newText"]
                 }
@@ -164,19 +165,74 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_edit_symbol",
                 "annotations": write_tx,
-                "description": "Surgical AST Symbol Editor: replaces a unique function, struct, class, or impl block by symbol name using exact Tree-Sitter byte spans with optional `verify='check'` compiler rollback gate and undoable `tx_id`.",
+                "description": "Surgical AST Symbol Editor: replaces a symbol by plain name or qualified path (`Class.Method`, `Struct::fn`) with optional `symbolKind`/`lineHint` overload disambiguation, `dryRun` diff preview, `verify='check'` rollback gate, and undoable `tx_id`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "filePath": { "type": "string" },
-                        "symbolName": { "type": "string", "description": "Exact symbol name to replace" },
+                        "symbolName": { "type": "string", "description": "Exact symbol name or qualified path (e.g. 'PlayerController.Update', 'MyStruct::run')" },
                         "newSource": { "type": "string", "description": "Complete replacement source for that symbol" },
+                        "symbolKind": { "type": "string", "description": "Optional kind filter to disambiguate duplicate names (e.g. 'method', 'fn', 'class')" },
+                        "lineHint": { "type": "integer", "description": "Optional 1-indexed line number to disambiguate overloaded methods" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check' (AST + compiler rollback gate), or 'none'" },
                         "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
-                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
+                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" },
+                        "dryRun": { "type": "boolean", "description": "Validate and return a unified diff preview without writing to disk (default: false)" }
                     },
                     "required": ["filePath", "symbolName", "newSource"]
+                }
+            },
+            {
+                "name": "storm_create_file",
+                "annotations": write_tx,
+                "description": "Transactional File Creator: creates a new file (and any missing parent directories within workspace root) with Tree-Sitter AST check, optional `verify='check'` gate, `dryRun` preview, and full `storm_undo` support (undo deletes the created file).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": { "type": "string", "description": "Workspace-relative path for the new file" },
+                        "content": { "type": "string", "description": "Full text content to write" },
+                        "overwrite": { "type": "boolean", "description": "Allow replacing an existing file (default: false)" },
+                        "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check', or 'none'" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"] },
+                        "checkTimeoutSecs": { "type": "integer" },
+                        "dryRun": { "type": "boolean", "description": "Validate and return a unified diff preview without creating the file (default: false)" }
+                    },
+                    "required": ["filePath", "content"]
+                }
+            },
+            {
+                "name": "storm_delete_file",
+                "annotations": write_tx,
+                "description": "Transactional File Deleter: snapshots file contents into the session journal before deleting, supports optional `verify='check'` rollback gate, `dryRun` preview, and full `storm_undo` restoration.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": { "type": "string", "description": "Workspace-relative path of the file to delete" },
+                        "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate ('none' default for delete; pass 'check' to run compiler gate and restore on failure)" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"] },
+                        "checkTimeoutSecs": { "type": "integer" },
+                        "dryRun": { "type": "boolean", "description": "Preview deletion diff without removing the file (default: false)" }
+                    },
+                    "required": ["filePath"]
+                }
+            },
+            {
+                "name": "storm_rename_file",
+                "annotations": write_tx,
+                "description": "Transactional File Renamer/Mover: moves a file within the workspace root atomically, supports optional `verify='check'` rollback gate, `dryRun` preview, and full `storm_undo` restoration of the original path.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "fromPath": { "type": "string", "description": "Workspace-relative source file path" },
+                        "toPath": { "type": "string", "description": "Workspace-relative destination file path" },
+                        "overwrite": { "type": "boolean", "description": "Allow replacing an existing destination file (default: false)" },
+                        "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate ('none' default for rename; pass 'check' to run compiler gate and revert on failure)" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"] },
+                        "checkTimeoutSecs": { "type": "integer" },
+                        "dryRun": { "type": "boolean", "description": "Validate and preview rename without touching disk (default: false)" }
+                    },
+                    "required": ["fromPath", "toPath"]
                 }
             },
             {
@@ -196,7 +252,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_edit_batch",
                 "annotations": write_tx,
-                "description": "All-or-Nothing Multi-File Atomic Editor: validates all edits in memory, supports `verify='check'` compiler rollback across ALL files, and records a single undoable `tx_id`.",
+                "description": "All-or-Nothing Multi-File Atomic Editor: validates all edits in memory, supports `dryRun` unified-diff previews, `verify='check'` compiler rollback across ALL files, and records a single undoable `tx_id`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -216,7 +272,8 @@ pub fn tool_definitions() -> Value {
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check' (AST + compiler rollback gate), or 'none'" },
                         "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
-                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
+                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" },
+                        "dryRun": { "type": "boolean", "description": "Validate all edits and return unified diffs without writing to disk (default: false)" }
                     },
                     "required": ["edits"]
                 }
@@ -224,7 +281,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_undo",
                 "annotations": write_tx,
-                "description": "Atomically reverts the latest committed edit transaction (or a specific `txId`) from the session edit journal.",
+                "description": "Atomically reverts the latest committed edit, create, delete, rename, or batch transaction (or a specific `txId`) from the session edit journal.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

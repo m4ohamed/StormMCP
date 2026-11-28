@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use storm_ast::parse_source;
 use storm_editor::{
-    apply_symbol_replace, apply_transactional_batch, apply_transactional_replace, restore_files,
-    BatchEditItem, BatchTxResult, EditJournal, JournalFileSnapshot, TxEditResult,
+    apply_create_file, apply_delete_file, apply_rename_file, apply_symbol_replace,
+    apply_transactional_batch, apply_transactional_replace, restore_files, BatchEditItem,
+    BatchTxResult, EditJournal, JournalFileSnapshot, TxEditResult,
 };
 use storm_spectral::{detect_jl_semantic_clones, estimate_tokens};
 use workspace::{is_test_path, WorkspaceIndex};
@@ -34,6 +35,8 @@ enum VerifyMode {
 
 trait CommitOutcome: Serialize {
     fn is_committed(&self) -> bool;
+    fn is_dry_run(&self) -> bool;
+    fn is_rolled_back(&self) -> bool;
     fn append_gate_passed(&mut self, preset: &str);
     fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool);
     fn set_tx_id(&mut self, tx_id: String);
@@ -42,6 +45,14 @@ trait CommitOutcome: Serialize {
 impl CommitOutcome for TxEditResult {
     fn is_committed(&self) -> bool {
         self.committed
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    fn is_rolled_back(&self) -> bool {
+        self.rolled_back
     }
 
     fn append_gate_passed(&mut self, preset: &str) {
@@ -62,6 +73,14 @@ impl CommitOutcome for TxEditResult {
 impl CommitOutcome for BatchTxResult {
     fn is_committed(&self) -> bool {
         self.committed
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    fn is_rolled_back(&self) -> bool {
+        self.rolled_back
     }
 
     fn append_gate_passed(&mut self, preset: &str) {
@@ -101,6 +120,14 @@ fn finalize_edit_tx<T: CommitOutcome>(
     index: &mut WorkspaceIndex,
     journal: &mut EditJournal,
 ) -> Value {
+    if res.is_dry_run() {
+        return if res.is_rolled_back() {
+            err_json(&res)
+        } else {
+            ok_json(&res)
+        };
+    }
+
     if !res.is_committed() {
         return err_json(&res);
     }
@@ -156,6 +183,10 @@ fn finalize_edit_tx<T: CommitOutcome>(
 }
 
 fn parse_verify_mode(args: &Value) -> Result<VerifyMode, String> {
+    parse_verify_mode_with_default(args, VerifyMode::Syntax)
+}
+
+fn parse_verify_mode_with_default(args: &Value, default: VerifyMode) -> Result<VerifyMode, String> {
     if let Some(v) = args.get("verify").and_then(|v| v.as_str()) {
         return match v {
             "none" => Ok(VerifyMode::None),
@@ -167,15 +198,14 @@ fn parse_verify_mode(args: &Value) -> Result<VerifyMode, String> {
             )),
         };
     }
-    let verify_syntax = args
-        .get("verifySyntax")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    Ok(if verify_syntax {
-        VerifyMode::Syntax
-    } else {
-        VerifyMode::None
-    })
+    if let Some(verify_syntax) = args.get("verifySyntax").and_then(|v| v.as_bool()) {
+        return Ok(if verify_syntax {
+            VerifyMode::Syntax
+        } else {
+            VerifyMode::None
+        });
+    }
+    Ok(default)
 }
 
 fn preset_command(preset: &str) -> Option<(&'static str, &'static [&'static str])> {
@@ -545,10 +575,13 @@ fn handle_tool_call(
                             continue;
                         }
                     }
-                    if sym.name.to_ascii_lowercase().contains(&q_lower) {
+                    if sym.name.to_ascii_lowercase().contains(&q_lower)
+                        || sym.qualified_name.to_ascii_lowercase().contains(&q_lower)
+                    {
                         matches.push(json!({
                             "file": rel,
                             "name": sym.name,
+                            "qualifiedName": sym.qualified_name,
                             "kind": sym.kind,
                             "startLine": sym.start_line,
                             "endLine": sym.end_line,
@@ -620,19 +653,18 @@ fn handle_tool_call(
                 Ok(m) => m,
                 Err(e) => return err_text(e),
             };
+            let dry_run = args
+                .get("dryRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let abs = match index.resolve_safe(rel) {
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let snapshots = fs::read_to_string(&abs)
+            let snapshots = fs::read(&abs)
                 .ok()
-                .map(|before_content| {
-                    vec![JournalFileSnapshot {
-                        path: abs.clone(),
-                        before_content,
-                    }]
-                })
+                .map(|before_bytes| vec![JournalFileSnapshot::present(abs.clone(), before_bytes)])
                 .unwrap_or_default();
 
             let res = apply_transactional_replace(
@@ -640,6 +672,7 @@ fn handle_tool_call(
                 old_text,
                 new_text,
                 mode != VerifyMode::None,
+                dry_run,
             );
             finalize_edit_tx("storm_edit_tx", res, mode, args, snapshots, index, journal)
         }
@@ -657,19 +690,23 @@ fn handle_tool_call(
                 Ok(m) => m,
                 Err(e) => return err_text(e),
             };
+            let kind_filter = args.get("symbolKind").and_then(|v| v.as_str());
+            let line_hint = args
+                .get("lineHint")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let dry_run = args
+                .get("dryRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let abs = match index.resolve_safe(rel) {
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let snapshots = fs::read_to_string(&abs)
+            let snapshots = fs::read(&abs)
                 .ok()
-                .map(|before_content| {
-                    vec![JournalFileSnapshot {
-                        path: abs.clone(),
-                        before_content,
-                    }]
-                })
+                .map(|before_bytes| vec![JournalFileSnapshot::present(abs.clone(), before_bytes)])
                 .unwrap_or_default();
 
             let res = apply_symbol_replace(
@@ -677,9 +714,112 @@ fn handle_tool_call(
                 sym_name,
                 new_src,
                 mode != VerifyMode::None,
+                kind_filter,
+                line_hint,
+                dry_run,
             );
             finalize_edit_tx(
                 "storm_edit_symbol",
+                res,
+                mode,
+                args,
+                snapshots,
+                index,
+                journal,
+            )
+        }
+        "storm_create_file" => {
+            let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: filePath");
+            };
+            let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: content");
+            };
+            let overwrite = args
+                .get("overwrite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dry_run = args
+                .get("dryRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mode = match parse_verify_mode(args) {
+                Ok(m) => m,
+                Err(e) => return err_text(e),
+            };
+            let abs = match index.resolve_safe(rel) {
+                Ok(p) => p,
+                Err(e) => return err_text(e),
+            };
+            let (res, snapshots) =
+                apply_create_file(&abs, content, overwrite, mode != VerifyMode::None, dry_run);
+            finalize_edit_tx(
+                "storm_create_file",
+                res,
+                mode,
+                args,
+                snapshots,
+                index,
+                journal,
+            )
+        }
+        "storm_delete_file" => {
+            let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: filePath");
+            };
+            let dry_run = args
+                .get("dryRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mode = match parse_verify_mode_with_default(args, VerifyMode::None) {
+                Ok(m) => m,
+                Err(e) => return err_text(e),
+            };
+            let abs = match index.resolve_safe(rel) {
+                Ok(p) => p,
+                Err(e) => return err_text(e),
+            };
+            let (res, snapshots) = apply_delete_file(&abs, dry_run);
+            finalize_edit_tx(
+                "storm_delete_file",
+                res,
+                mode,
+                args,
+                snapshots,
+                index,
+                journal,
+            )
+        }
+        "storm_rename_file" => {
+            let Some(from_rel) = args.get("fromPath").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: fromPath");
+            };
+            let Some(to_rel) = args.get("toPath").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: toPath");
+            };
+            let overwrite = args
+                .get("overwrite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dry_run = args
+                .get("dryRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mode = match parse_verify_mode_with_default(args, VerifyMode::None) {
+                Ok(m) => m,
+                Err(e) => return err_text(e),
+            };
+            let from_abs = match index.resolve_safe(from_rel) {
+                Ok(p) => p,
+                Err(e) => return err_text(e),
+            };
+            let to_abs = match index.resolve_safe(to_rel) {
+                Ok(p) => p,
+                Err(e) => return err_text(e),
+            };
+            let (res, snapshots) = apply_rename_file(&from_abs, &to_abs, overwrite, dry_run);
+            finalize_edit_tx(
+                "storm_rename_file",
                 res,
                 mode,
                 args,
@@ -752,6 +892,10 @@ fn handle_tool_call(
                 Ok(m) => m,
                 Err(e) => return err_text(e),
             };
+            let dry_run = args
+                .get("dryRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let mut items = Vec::with_capacity(arr.len());
             let mut snapshots = Vec::with_capacity(arr.len());
@@ -769,11 +913,8 @@ fn handle_tool_call(
                     Ok(p) => p,
                     Err(e) => return err_text(format!("Edit #{} rejected: {}", i, e)),
                 };
-                if let Ok(before_content) = fs::read_to_string(&abs) {
-                    snapshots.push(JournalFileSnapshot {
-                        path: abs.clone(),
-                        before_content,
-                    });
+                if let Ok(before_bytes) = fs::read(&abs) {
+                    snapshots.push(JournalFileSnapshot::present(abs.clone(), before_bytes));
                 }
                 items.push(BatchEditItem {
                     path: abs,
@@ -782,7 +923,7 @@ fn handle_tool_call(
                 });
             }
 
-            let res = apply_transactional_batch(&items, mode != VerifyMode::None);
+            let res = apply_transactional_batch(&items, mode != VerifyMode::None, dry_run);
             finalize_edit_tx(
                 "storm_edit_batch",
                 res,
@@ -1130,19 +1271,21 @@ mod tests {
         // Snapshot points to a nonexistent parent dir to force `restore_files` failure
         // when the semantic gate fails.
         let missing = tmp.join("removed_subdir").join("broken.rs");
-        let snapshots = vec![JournalFileSnapshot {
-            path: missing.clone(),
-            before_content: "pub fn ok() {}\n".to_string(),
-        }];
+        let snapshots = vec![JournalFileSnapshot::present(
+            missing.clone(),
+            b"pub fn ok() {}\n".to_vec(),
+        )];
         let res = TxEditResult {
             committed: true,
             rolled_back: false,
+            dry_run: false,
             tx_id: None,
             file: missing.display().to_string(),
             message: "Committed.".to_string(),
             syntax_errors: Vec::new(),
             lines_before: 1,
             lines_after: 1,
+            diff: None,
         };
         let args = json!({
             "verify": "check",
@@ -1265,6 +1408,81 @@ mod tests {
         assert!(files.contains(&"src/auth.rs"));
         assert!(files.contains(&"src/api.rs"));
         assert!(!files.contains(&"tests/auth_test.rs"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_file_ops_create_rename_delete_dry_run_and_undo() {
+        let tmp = std::env::temp_dir().join("storm_v070_main_file_ops");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        // Dry-run create should not write to disk or record journal entry
+        let dr = handle_tool_call(
+            "storm_create_file",
+            &json!({
+                "filePath": "src/new_mod/item.rs",
+                "content": "pub fn item() -> i32 { 7 }\n",
+                "dryRun": true
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert!(dr.get("isError").is_none());
+        assert!(!tmp.join("src/new_mod/item.rs").exists());
+
+        // Real create in nested new dir
+        let cr = handle_tool_call(
+            "storm_create_file",
+            &json!({
+                "filePath": "src/new_mod/item.rs",
+                "content": "pub fn item() -> i32 { 7 }\n"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert!(cr.get("isError").is_none());
+        assert!(tmp.join("src/new_mod/item.rs").exists());
+
+        // Rename
+        let rn = handle_tool_call(
+            "storm_rename_file",
+            &json!({
+                "fromPath": "src/new_mod/item.rs",
+                "toPath": "src/new_mod/moved.rs"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert!(rn.get("isError").is_none());
+        assert!(!tmp.join("src/new_mod/item.rs").exists());
+        assert!(tmp.join("src/new_mod/moved.rs").exists());
+
+        // Undo rename
+        let u_rn = handle_tool_call("storm_undo", &json!({}), &mut index, &mut journal);
+        assert!(u_rn.get("isError").is_none());
+        assert!(tmp.join("src/new_mod/item.rs").exists());
+        assert!(!tmp.join("src/new_mod/moved.rs").exists());
+
+        // Delete + Undo delete
+        let dl = handle_tool_call(
+            "storm_delete_file",
+            &json!({ "filePath": "src/new_mod/item.rs" }),
+            &mut index,
+            &mut journal,
+        );
+        assert!(dl.get("isError").is_none());
+        assert!(!tmp.join("src/new_mod/item.rs").exists());
+
+        let u_dl = handle_tool_call("storm_undo", &json!({}), &mut index, &mut journal);
+        assert!(u_dl.get("isError").is_none());
+        assert_eq!(
+            fs::read_to_string(tmp.join("src/new_mod/item.rs")).unwrap(),
+            "pub fn item() -> i32 { 7 }\n"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

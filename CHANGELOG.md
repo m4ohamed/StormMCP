@@ -2,6 +2,12 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.7.0] - 2026-11-28
+- **`FileState` Undo Journal (`storm-editor`):** Upgraded `JournalFileSnapshot` from string-only content to `FileState::Absent | FileState::Present { content }` so `storm_undo` and semantic rollbacks reverse edits, creations, deletions, and renames uniformly.
+- **Transactional File Operations (`storm_create_file`, `storm_delete_file`, `storm_rename_file` — 20 MCP Tools):** Added atomic, workspace-confined file creation (supporting new nested directories), deletion, and renaming with optional `verify: "check"` compiler rollback gates and full `storm_undo` support.
+- **Qualified Symbol Paths & Overload Disambiguation (`storm-ast`, `storm-server`):** Added `AstSymbol.qualified_name` (`PlayerController.Update`, `MyNamespace.PlayerController.Update`, `MyStruct::run`) and `find_symbol_resolved` with optional `symbolKind` and `lineHint` parameters on `storm_edit_symbol`.
+- **`dryRun` Unified Diff Preview Across All Write Tools:** Added `dryRun: true` support to `storm_edit_tx`, `storm_edit_symbol`, `storm_edit_batch`, `storm_create_file`, `storm_delete_file`, and `storm_rename_file` to validate and return compact unified diffs without touching disk or recording journal entries.
+
 ## [0.6.0] - 2026-11-28
 - **Reliability Gate (`storm-editor`, `storm-server`):** Eliminated all silent rollback failures in `restore_files`, `apply_transactional_batch`, and `finalize_edit_tx`; recorded transactions in `EditJournal` **before** running `verify: "check"` (discarding only on 100% rollback, retaining `tx_id` for `storm_undo` on partial failure); upgraded `runner.rs` to terminate the entire child process tree on timeout (`process_group(0)` + `kill -9 -pid` on Unix, `taskkill /T /F` on Windows); added 4 fault-injection tests.
 - **Release Integrity (`npm`):** Pinned `npm/bin/storm-mcp.js` downloads to `releases/download/v${VERSION}` instead of floating `latest` and enforced `SHA-256` verification against `SHA256SUMS.txt`.

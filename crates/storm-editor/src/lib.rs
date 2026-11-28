@@ -4,12 +4,18 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use storm_ast::{find_unique_symbol, parse_source, SyntaxIssue};
+use storm_ast::{find_symbol_resolved, parse_source, SyntaxIssue};
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxEditResult {
     pub committed: bool,
     pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_id: Option<String>,
     pub file: String,
@@ -17,6 +23,8 @@ pub struct TxEditResult {
     pub syntax_errors: Vec<SyntaxIssue>,
     pub lines_before: usize,
     pub lines_after: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +38,8 @@ pub struct BatchEditItem {
 pub struct BatchTxResult {
     pub committed: bool,
     pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_id: Option<String>,
     pub files_modified: usize,
@@ -37,10 +47,36 @@ pub struct BatchTxResult {
     pub results: Vec<TxEditResult>,
 }
 
+/// Captures the exact pre-transaction state of a file path so `storm_undo` and semantic
+/// rollback can reverse edits, creations, deletions, and renames uniformly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileState {
+    Absent,
+    Present { content: Vec<u8> },
+}
+
 #[derive(Debug, Clone)]
 pub struct JournalFileSnapshot {
     pub path: PathBuf,
-    pub before_content: String,
+    pub before: FileState,
+}
+
+impl JournalFileSnapshot {
+    pub fn present(path: PathBuf, content: impl Into<Vec<u8>>) -> Self {
+        Self {
+            path,
+            before: FileState::Present {
+                content: content.into(),
+            },
+        }
+    }
+
+    pub fn absent(path: PathBuf) -> Self {
+        Self {
+            path,
+            before: FileState::Absent,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,14 +191,24 @@ impl EditJournal {
     }
 }
 
-/// Attempts to restore every snapshot in reverse order. Never aborts early on the first
-/// error so all remaining files are still recovered; returns `Err` listing every failure
-/// if any file could not be restored.
+/// Attempts to restore every snapshot in reverse order (handling both `Present` writes
+/// and `Absent` removals). Never aborts early on the first error so all remaining files
+/// are still recovered; returns `Err` listing every failure if any file could not be restored.
 pub fn restore_files(snapshots: &[JournalFileSnapshot]) -> Result<usize, String> {
     let mut restored = 0usize;
     let mut failures: Vec<String> = Vec::new();
     for snap in snapshots.iter().rev() {
-        match atomic_write_file(&snap.path, snap.before_content.as_bytes()) {
+        let op = match &snap.before {
+            FileState::Present { content } => atomic_write_file(&snap.path, content),
+            FileState::Absent => {
+                if snap.path.exists() {
+                    fs::remove_file(&snap.path)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        match op {
             Ok(()) => restored += 1,
             Err(e) => failures.push(format!("'{}': {}", snap.path.display(), e)),
         }
@@ -178,6 +224,79 @@ pub fn restore_files(snapshots: &[JournalFileSnapshot]) -> Result<usize, String>
             failures.join("; ")
         ))
     }
+}
+
+/// Generates a compact unified diff snippet between `before` and `after` for `dryRun` previews.
+pub fn generate_unified_diff(file_label: &str, before: &str, after: &str) -> String {
+    if before == after {
+        return format!("--- a/{}\n+++ b/{}\n(no changes)\n", file_label, file_label);
+    }
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let ctx = 2usize;
+    let old_start = prefix.saturating_sub(ctx);
+    let old_end = (old_lines.len() - suffix + ctx).min(old_lines.len());
+    let new_start = prefix.saturating_sub(ctx);
+    let new_end = (new_lines.len() - suffix + ctx).min(new_lines.len());
+
+    let mut out = format!(
+        "--- a/{}\n+++ b/{}\n@@ -{},{} +{},{} @@\n",
+        file_label,
+        file_label,
+        old_start + 1,
+        old_end.saturating_sub(old_start),
+        new_start + 1,
+        new_end.saturating_sub(new_start)
+    );
+
+    let mut emitted = 0usize;
+    const MAX_DIFF_LINES: usize = 120;
+
+    for line in &old_lines[old_start..prefix] {
+        if emitted < MAX_DIFF_LINES {
+            out.push_str(&format!(" {}\n", line));
+            emitted += 1;
+        }
+    }
+    for line in &old_lines[prefix..(old_lines.len() - suffix)] {
+        if emitted < MAX_DIFF_LINES {
+            out.push_str(&format!("-{}\n", line));
+            emitted += 1;
+        }
+    }
+    for line in &new_lines[prefix..(new_lines.len() - suffix)] {
+        if emitted < MAX_DIFF_LINES {
+            out.push_str(&format!("+{}\n", line));
+            emitted += 1;
+        }
+    }
+    for line in &new_lines[(new_lines.len() - suffix)..new_end] {
+        if emitted < MAX_DIFF_LINES {
+            out.push_str(&format!(" {}\n", line));
+            emitted += 1;
+        }
+    }
+    if emitted >= MAX_DIFF_LINES {
+        out.push_str("... (diff truncated)\n");
+    }
+    out
 }
 
 fn error_multiset(issues: &[SyntaxIssue]) -> HashMap<(String, String), usize> {
@@ -250,6 +369,7 @@ pub fn apply_transactional_replace(
     old_text: &str,
     new_text: &str,
     verify_syntax: bool,
+    dry_run: bool,
 ) -> TxEditResult {
     let batch = apply_transactional_batch(
         &[BatchEditItem {
@@ -258,27 +378,32 @@ pub fn apply_transactional_replace(
             new_text: new_text.to_string(),
         }],
         verify_syntax,
+        dry_run,
     );
     batch.results.into_iter().next().unwrap_or(TxEditResult {
         committed: false,
         rolled_back: true,
+        dry_run,
         tx_id: None,
         file: path.display().to_string(),
         message: batch.message,
         syntax_errors: Vec::new(),
         lines_before: 0,
         lines_after: 0,
+        diff: None,
     })
 }
 
 pub fn apply_transactional_batch(
     edits: &[BatchEditItem],
     verify_syntax: bool,
+    dry_run: bool,
 ) -> BatchTxResult {
     if edits.is_empty() {
         return BatchTxResult {
             committed: false,
             rolled_back: false,
+            dry_run,
             tx_id: None,
             files_modified: 0,
             message: "No edits provided in batch.".to_string(),
@@ -307,12 +432,14 @@ pub fn apply_transactional_batch(
                 results.push(TxEditResult {
                     committed: false,
                     rolled_back: true,
+                    dry_run,
                     tx_id: None,
                     file: file_display,
                     message: format!("Failed to read target file: {}", e),
                     syntax_errors: Vec::new(),
                     lines_before: 0,
                     lines_after: 0,
+                    diff: None,
                 });
                 continue;
             }
@@ -325,12 +452,14 @@ pub fn apply_transactional_batch(
             results.push(TxEditResult {
                 committed: false,
                 rolled_back: true,
+                dry_run,
                 tx_id: None,
                 file: file_display,
                 message: "Target `oldText` was not found in file.".to_string(),
                 syntax_errors: Vec::new(),
                 lines_before,
                 lines_after: lines_before,
+                diff: None,
             });
             continue;
         }
@@ -339,6 +468,7 @@ pub fn apply_transactional_batch(
             results.push(TxEditResult {
                 committed: false,
                 rolled_back: true,
+                dry_run,
                 tx_id: None,
                 file: file_display,
                 message: format!(
@@ -348,6 +478,7 @@ pub fn apply_transactional_batch(
                 syntax_errors: Vec::new(),
                 lines_before,
                 lines_after: lines_before,
+                diff: None,
             });
             continue;
         }
@@ -364,6 +495,7 @@ pub fn apply_transactional_batch(
                 results.push(TxEditResult {
                     committed: false,
                     rolled_back: true,
+                    dry_run,
                     tx_id: None,
                     file: file_display,
                     message: format!(
@@ -373,11 +505,17 @@ pub fn apply_transactional_batch(
                     syntax_errors: newly_introduced,
                     lines_before,
                     lines_after,
+                    diff: None,
                 });
                 continue;
             }
         }
 
+        let diff = if dry_run {
+            Some(generate_unified_diff(&file_display, &original, &candidate))
+        } else {
+            None
+        };
         prepared.push(PreparedEdit {
             path: item.path.clone(),
             original,
@@ -388,12 +526,18 @@ pub fn apply_transactional_batch(
         results.push(TxEditResult {
             committed: false,
             rolled_back: false,
+            dry_run,
             tx_id: None,
             file: file_display,
-            message: "Validated in memory.".to_string(),
+            message: if dry_run {
+                "Dry-run validated by Tree-Sitter AST. Disk was NOT modified.".to_string()
+            } else {
+                "Validated in memory.".to_string()
+            },
             syntax_errors: Vec::new(),
             lines_before,
             lines_after,
+            diff,
         });
     }
 
@@ -405,10 +549,26 @@ pub fn apply_transactional_batch(
         return BatchTxResult {
             committed: false,
             rolled_back: true,
+            dry_run,
             tx_id: None,
             files_modified: 0,
             message: "ALL-OR-NOTHING ROLLBACK: One or more edits failed validation. Zero files were modified."
                 .to_string(),
+            results,
+        };
+    }
+
+    if dry_run {
+        return BatchTxResult {
+            committed: false,
+            rolled_back: false,
+            dry_run: true,
+            tx_id: None,
+            files_modified: 0,
+            message: format!(
+                "DRY RUN: All {} file(s) passed validation. Zero bytes written to disk.",
+                prepared.len()
+            ),
             results,
         };
     }
@@ -449,6 +609,7 @@ pub fn apply_transactional_batch(
             return BatchTxResult {
                 committed: false,
                 rolled_back: fully_rolled_back,
+                dry_run: false,
                 tx_id: None,
                 files_modified: restore_failures.len(),
                 message,
@@ -468,6 +629,7 @@ pub fn apply_transactional_batch(
     BatchTxResult {
         committed: true,
         rolled_back: false,
+        dry_run: false,
         tx_id: None,
         files_modified: prepared.len(),
         message: format!(
@@ -483,6 +645,9 @@ pub fn apply_symbol_replace(
     symbol_name: &str,
     new_source: &str,
     verify_syntax: bool,
+    kind_filter: Option<&str>,
+    line_hint: Option<usize>,
+    dry_run: bool,
 ) -> TxEditResult {
     let file_display = path.display().to_string();
     let original = match fs::read_to_string(path) {
@@ -491,29 +656,33 @@ pub fn apply_symbol_replace(
             return TxEditResult {
                 committed: false,
                 rolled_back: false,
+                dry_run,
                 tx_id: None,
                 file: file_display,
                 message: format!("Failed to read target file: {}", e),
                 syntax_errors: Vec::new(),
                 lines_before: 0,
                 lines_after: 0,
+                diff: None,
             };
         }
     };
 
     let lines_before = original.lines().count();
-    let sym = match find_unique_symbol(path, &original, symbol_name) {
+    let sym = match find_symbol_resolved(path, &original, symbol_name, kind_filter, line_hint) {
         Ok(s) => s,
         Err(e) => {
             return TxEditResult {
                 committed: false,
                 rolled_back: false,
+                dry_run,
                 tx_id: None,
                 file: file_display,
                 message: e,
                 syntax_errors: Vec::new(),
                 lines_before,
                 lines_after: lines_before,
+                diff: None,
             };
         }
     };
@@ -532,45 +701,560 @@ pub fn apply_symbol_replace(
             return TxEditResult {
                 committed: false,
                 rolled_back: true,
+                dry_run,
                 tx_id: None,
                 file: file_display,
                 message: format!(
                     "ATOMIC ROLLBACK: Symbol '{}' replacement introduced {} new Tree-Sitter syntax error(s). Disk was NOT modified.",
-                    symbol_name,
+                    sym.qualified_name,
                     newly_introduced.len()
                 ),
                 syntax_errors: newly_introduced,
                 lines_before,
                 lines_after,
+                diff: None,
             };
         }
+    }
+
+    if dry_run {
+        return TxEditResult {
+            committed: false,
+            rolled_back: false,
+            dry_run: true,
+            tx_id: None,
+            file: file_display.clone(),
+            message: format!(
+                "DRY RUN: Symbol '{}' (L{}-L{}) validated via Tree-Sitter. Disk was NOT modified.",
+                sym.qualified_name, sym.start_line, sym.end_line
+            ),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after,
+            diff: Some(generate_unified_diff(&file_display, &original, &candidate)),
+        };
     }
 
     match atomic_write_file(path, candidate.as_bytes()) {
         Ok(()) => TxEditResult {
             committed: true,
             rolled_back: false,
+            dry_run: false,
             tx_id: None,
             file: file_display,
             message: format!(
                 "Symbol '{}' (L{}-L{}) replaced via Tree-Sitter byte span and committed atomically.",
-                symbol_name, sym.start_line, sym.end_line
+                sym.qualified_name, sym.start_line, sym.end_line
             ),
             syntax_errors: Vec::new(),
             lines_before,
             lines_after,
+            diff: None,
         },
         Err(e) => TxEditResult {
             committed: false,
             rolled_back: true,
+            dry_run: false,
             tx_id: None,
             file: file_display,
             message: format!("Atomic disk commit failed: {}", e),
             syntax_errors: Vec::new(),
             lines_before,
             lines_after: lines_before,
+            diff: None,
         },
     }
+}
+
+pub fn apply_create_file(
+    path: &Path,
+    content: &str,
+    overwrite: bool,
+    verify_syntax: bool,
+    dry_run: bool,
+) -> (TxEditResult, Vec<JournalFileSnapshot>) {
+    let file_display = path.display().to_string();
+    let existed = path.exists();
+    if existed && !overwrite {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run,
+                tx_id: None,
+                file: file_display,
+                message: "File already exists; pass overwrite=true to replace it.".to_string(),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+                diff: None,
+            },
+            Vec::new(),
+        );
+    }
+
+    let before_str = if existed {
+        match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    TxEditResult {
+                        committed: false,
+                        rolled_back: false,
+                        dry_run,
+                        tx_id: None,
+                        file: file_display,
+                        message: format!("Failed to read existing file before overwrite: {}", e),
+                        syntax_errors: Vec::new(),
+                        lines_before: 0,
+                        lines_after: 0,
+                        diff: None,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    let lines_before = before_str.lines().count();
+    let lines_after = content.lines().count();
+
+    if verify_syntax {
+        let errs = parse_source(path, content).syntax_errors;
+        if !errs.is_empty() {
+            return (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: true,
+                    dry_run,
+                    tx_id: None,
+                    file: file_display,
+                    message: format!(
+                        "ATOMIC ROLLBACK: New file contains {} Tree-Sitter syntax error(s). Disk was NOT modified.",
+                        errs.len()
+                    ),
+                    syntax_errors: errs,
+                    lines_before,
+                    lines_after,
+                    diff: None,
+                },
+                Vec::new(),
+            );
+        }
+    }
+
+    if dry_run {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run: true,
+                tx_id: None,
+                file: file_display.clone(),
+                message: "DRY RUN: File creation validated. Disk was NOT modified.".to_string(),
+                syntax_errors: Vec::new(),
+                lines_before,
+                lines_after,
+                diff: Some(generate_unified_diff(&file_display, &before_str, content)),
+            },
+            Vec::new(),
+        );
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return (
+                    TxEditResult {
+                        committed: false,
+                        rolled_back: false,
+                        dry_run: false,
+                        tx_id: None,
+                        file: file_display,
+                        message: format!("Failed to create parent directory: {}", e),
+                        syntax_errors: Vec::new(),
+                        lines_before,
+                        lines_after: lines_before,
+                        diff: None,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    let snapshot = if existed {
+        JournalFileSnapshot::present(path.to_path_buf(), before_str.into_bytes())
+    } else {
+        JournalFileSnapshot::absent(path.to_path_buf())
+    };
+
+    match atomic_write_file(path, content.as_bytes()) {
+        Ok(()) => (
+            TxEditResult {
+                committed: true,
+                rolled_back: false,
+                dry_run: false,
+                tx_id: None,
+                file: file_display,
+                message: if existed {
+                    "Overwrote file atomically (undoable via storm_undo).".to_string()
+                } else {
+                    "Created file atomically (undoable via storm_undo).".to_string()
+                },
+                syntax_errors: Vec::new(),
+                lines_before,
+                lines_after,
+                diff: None,
+            },
+            vec![snapshot],
+        ),
+        Err(e) => (
+            TxEditResult {
+                committed: false,
+                rolled_back: true,
+                dry_run: false,
+                tx_id: None,
+                file: file_display,
+                message: format!("Atomic file creation failed: {}", e),
+                syntax_errors: Vec::new(),
+                lines_before,
+                lines_after: lines_before,
+                diff: None,
+            },
+            Vec::new(),
+        ),
+    }
+}
+
+pub fn apply_delete_file(path: &Path, dry_run: bool) -> (TxEditResult, Vec<JournalFileSnapshot>) {
+    let file_display = path.display().to_string();
+    if !path.is_file() {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run,
+                tx_id: None,
+                file: file_display,
+                message: "Target file does not exist or is not a regular file.".to_string(),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+                diff: None,
+            },
+            Vec::new(),
+        );
+    }
+
+    let before_bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: false,
+                    dry_run,
+                    tx_id: None,
+                    file: file_display,
+                    message: format!("Failed to snapshot file before deletion: {}", e),
+                    syntax_errors: Vec::new(),
+                    lines_before: 0,
+                    lines_after: 0,
+                    diff: None,
+                },
+                Vec::new(),
+            );
+        }
+    };
+    let before_text = String::from_utf8_lossy(&before_bytes);
+    let lines_before = before_text.lines().count();
+
+    if dry_run {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run: true,
+                tx_id: None,
+                file: file_display.clone(),
+                message: "DRY RUN: File deletion validated. Disk was NOT modified.".to_string(),
+                syntax_errors: Vec::new(),
+                lines_before,
+                lines_after: 0,
+                diff: Some(generate_unified_diff(&file_display, &before_text, "")),
+            },
+            Vec::new(),
+        );
+    }
+
+    match fs::remove_file(path) {
+        Ok(()) => (
+            TxEditResult {
+                committed: true,
+                rolled_back: false,
+                dry_run: false,
+                tx_id: None,
+                file: file_display,
+                message: "Deleted file atomically (restorable via storm_undo).".to_string(),
+                syntax_errors: Vec::new(),
+                lines_before,
+                lines_after: 0,
+                diff: None,
+            },
+            vec![JournalFileSnapshot::present(
+                path.to_path_buf(),
+                before_bytes,
+            )],
+        ),
+        Err(e) => (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run: false,
+                tx_id: None,
+                file: file_display,
+                message: format!("Failed to delete file: {}", e),
+                syntax_errors: Vec::new(),
+                lines_before,
+                lines_after: lines_before,
+                diff: None,
+            },
+            Vec::new(),
+        ),
+    }
+}
+
+pub fn apply_rename_file(
+    from: &Path,
+    to: &Path,
+    overwrite: bool,
+    dry_run: bool,
+) -> (TxEditResult, Vec<JournalFileSnapshot>) {
+    let from_display = from.display().to_string();
+    let to_display = to.display().to_string();
+    if from == to {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run,
+                tx_id: None,
+                file: to_display,
+                message: "Source and destination paths are identical.".to_string(),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+                diff: None,
+            },
+            Vec::new(),
+        );
+    }
+    if !from.is_file() {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run,
+                tx_id: None,
+                file: from_display,
+                message: "Source file does not exist or is not a regular file.".to_string(),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+                diff: None,
+            },
+            Vec::new(),
+        );
+    }
+    let to_existed = to.exists();
+    if to_existed && !overwrite {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run,
+                tx_id: None,
+                file: to_display,
+                message: "Destination file already exists; pass overwrite=true to replace it."
+                    .to_string(),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+                diff: None,
+            },
+            Vec::new(),
+        );
+    }
+
+    let from_bytes = match fs::read(from) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: false,
+                    dry_run,
+                    tx_id: None,
+                    file: from_display,
+                    message: format!("Failed to read source file: {}", e),
+                    syntax_errors: Vec::new(),
+                    lines_before: 0,
+                    lines_after: 0,
+                    diff: None,
+                },
+                Vec::new(),
+            );
+        }
+    };
+    let to_before = if to_existed {
+        match fs::read(to) {
+            Ok(b) => FileState::Present { content: b },
+            Err(e) => {
+                return (
+                    TxEditResult {
+                        committed: false,
+                        rolled_back: false,
+                        dry_run,
+                        tx_id: None,
+                        file: to_display,
+                        message: format!("Failed to snapshot destination file: {}", e),
+                        syntax_errors: Vec::new(),
+                        lines_before: 0,
+                        lines_after: 0,
+                        diff: None,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    } else {
+        FileState::Absent
+    };
+
+    let line_count = String::from_utf8_lossy(&from_bytes).lines().count();
+
+    if dry_run {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: false,
+                dry_run: true,
+                tx_id: None,
+                file: to_display.clone(),
+                message: format!(
+                    "DRY RUN: Rename '{}' -> '{}' validated. Disk was NOT modified.",
+                    from_display, to_display
+                ),
+                syntax_errors: Vec::new(),
+                lines_before: line_count,
+                lines_after: line_count,
+                diff: Some(format!("rename from {}\nrename to {}\n", from_display, to_display)),
+            },
+            Vec::new(),
+        );
+    }
+
+    if let Some(parent) = to.parent() {
+        if !parent.exists() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return (
+                    TxEditResult {
+                        committed: false,
+                        rolled_back: false,
+                        dry_run: false,
+                        tx_id: None,
+                        file: to_display,
+                        message: format!("Failed to create destination parent directory: {}", e),
+                        syntax_errors: Vec::new(),
+                        lines_before: line_count,
+                        lines_after: line_count,
+                        diff: None,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    if let Err(e) = atomic_write_file(to, &from_bytes) {
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: true,
+                dry_run: false,
+                tx_id: None,
+                file: to_display,
+                message: format!("Failed to write destination file: {}", e),
+                syntax_errors: Vec::new(),
+                lines_before: line_count,
+                lines_after: line_count,
+                diff: None,
+            },
+            Vec::new(),
+        );
+    }
+
+    if let Err(e) = fs::remove_file(from) {
+        let rb = restore_files(&[JournalFileSnapshot {
+            path: to.to_path_buf(),
+            before: to_before,
+        }]);
+        let fully_rb = rb.is_ok();
+        return (
+            TxEditResult {
+                committed: false,
+                rolled_back: fully_rb,
+                dry_run: false,
+                tx_id: None,
+                file: from_display,
+                message: match rb {
+                    Ok(_) => format!(
+                        "ATOMIC ROLLBACK: Failed to remove source after copy ({}); destination restored.",
+                        e
+                    ),
+                    Err(re) => format!(
+                        "PARTIAL ROLLBACK FAILURE: Failed to remove source ({}); destination restore also failed: {}",
+                        e, re
+                    ),
+                },
+                syntax_errors: Vec::new(),
+                lines_before: line_count,
+                lines_after: line_count,
+                diff: None,
+            },
+            Vec::new(),
+        );
+    }
+
+    let snapshots = vec![
+        JournalFileSnapshot::present(from.to_path_buf(), from_bytes),
+        JournalFileSnapshot {
+            path: to.to_path_buf(),
+            before: to_before,
+        },
+    ];
+
+    (
+        TxEditResult {
+            committed: true,
+            rolled_back: false,
+            dry_run: false,
+            tx_id: None,
+            file: to_display.clone(),
+            message: format!(
+                "Renamed '{}' -> '{}' atomically (undoable via storm_undo).",
+                from_display, to_display
+            ),
+            syntax_errors: Vec::new(),
+            lines_before: line_count,
+            lines_after: line_count,
+            diff: None,
+        },
+        snapshots,
+    )
 }
 
 #[cfg(test)]
@@ -600,6 +1284,7 @@ mod tests {
                 },
             ],
             true,
+            false,
         );
         assert!(!batch.committed);
         assert!(batch.rolled_back);
@@ -617,7 +1302,7 @@ mod tests {
         let orig = "pub fn greet() -> &'static str {\n    \"hi\"\n}\n";
         fs::write(&f, orig).unwrap();
 
-        let bad = apply_symbol_replace(&f, "greet", "pub fn greet( { broken", true);
+        let bad = apply_symbol_replace(&f, "greet", "pub fn greet( { broken", true, None, None, false);
         assert!(!bad.committed);
         assert!(bad.rolled_back);
         assert_eq!(fs::read_to_string(&f).unwrap(), orig);
@@ -627,6 +1312,9 @@ mod tests {
             "greet",
             "pub fn greet() -> &'static str { \"hello\" }",
             true,
+            None,
+            None,
+            false,
         );
         assert!(ok.committed);
         assert!(fs::read_to_string(&f).unwrap().contains("hello"));
@@ -643,10 +1331,7 @@ mod tests {
         let mut journal = EditJournal::new();
         let tx = journal.record(
             "storm_edit_tx",
-            vec![JournalFileSnapshot {
-                path: f.clone(),
-                before_content: orig.to_string(),
-            }],
+            vec![JournalFileSnapshot::present(f.clone(), orig.as_bytes())],
         );
         fs::write(&f, "pub fn v() -> i32 { 99 }\n").unwrap();
 
@@ -669,17 +1354,13 @@ mod tests {
         let mut journal = EditJournal::new();
         let tx = journal.record(
             "storm_edit_tx",
-            vec![JournalFileSnapshot {
-                path: missing,
-                before_content: "fn x() {}\n".to_string(),
-            }],
+            vec![JournalFileSnapshot::present(missing, b"fn x() {}\n".to_vec())],
         );
 
         let fail1 = journal.undo(Some(&tx));
         assert!(!fail1.undone);
         assert!(fail1.message.contains("retained"));
 
-        // Entry must still exist in the journal after a failed restore.
         let fail2 = journal.undo(Some(&tx));
         assert!(!fail2.undone);
         assert!(!fail2.message.contains("not found"));
@@ -696,18 +1377,9 @@ mod tests {
         fs::write(&f3, "pub fn c() { /* dirty */ }\n").unwrap();
 
         let snapshots = vec![
-            JournalFileSnapshot {
-                path: f1.clone(),
-                before_content: "pub fn a() { /* clean */ }\n".to_string(),
-            },
-            JournalFileSnapshot {
-                path: missing,
-                before_content: "pub fn b() {}\n".to_string(),
-            },
-            JournalFileSnapshot {
-                path: f3.clone(),
-                before_content: "pub fn c() { /* clean */ }\n".to_string(),
-            },
+            JournalFileSnapshot::present(f1.clone(), b"pub fn a() { /* clean */ }\n".to_vec()),
+            JournalFileSnapshot::present(missing, b"pub fn b() {}\n".to_vec()),
+            JournalFileSnapshot::present(f3.clone(), b"pub fn c() { /* clean */ }\n".to_vec()),
         ];
 
         let err = restore_files(&snapshots).expect_err("missing directory must fail restore");
@@ -739,5 +1411,63 @@ mod tests {
         assert!(res.message.contains("not found"));
 
         assert!(journal.discard(&tx2));
+    }
+
+    #[test]
+    fn create_delete_rename_are_fully_undoable_via_file_state_journal() {
+        let dir = std::env::temp_dir().join("storm_v070_file_ops_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("created.rs");
+        let f2 = dir.join("renamed.rs");
+        let mut journal = EditJournal::new();
+
+        // 1. Create + Undo -> file is removed
+        let (cr, cr_snaps) = apply_create_file(&f1, "pub fn created() -> i32 { 1 }\n", false, true, false);
+        assert!(cr.committed);
+        assert!(f1.exists());
+        let tx_create = journal.record("storm_create_file", cr_snaps);
+        let u1 = journal.undo(Some(&tx_create));
+        assert!(u1.undone);
+        assert!(!f1.exists(), "undo of create must delete the created file");
+
+        // 2. Re-create, Rename + Undo -> old path restored, new path removed
+        let (cr2, _) = apply_create_file(&f1, "pub fn moved() -> i32 { 2 }\n", false, true, false);
+        assert!(cr2.committed);
+        let (rn, rn_snaps) = apply_rename_file(&f1, &f2, false, false);
+        assert!(rn.committed);
+        assert!(!f1.exists() && f2.exists());
+        let tx_rename = journal.record("storm_rename_file", rn_snaps);
+        let u2 = journal.undo(Some(&tx_rename));
+        assert!(u2.undone);
+        assert!(f1.exists() && !f2.exists(), "undo of rename must restore original path");
+
+        // 3. Delete + Undo -> file is restored with exact contents
+        let (dl, dl_snaps) = apply_delete_file(&f1, false);
+        assert!(dl.committed);
+        assert!(!f1.exists());
+        let tx_del = journal.record("storm_delete_file", dl_snaps);
+        let u3 = journal.undo(Some(&tx_del));
+        assert!(u3.undone);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), "pub fn moved() -> i32 { 2 }\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_previews_unified_diff_without_modifying_disk() {
+        let f = std::env::temp_dir().join("storm_v070_dry_run.rs");
+        let orig = "pub fn value() -> i32 {\n    10\n}\n";
+        fs::write(&f, orig).unwrap();
+
+        let res = apply_transactional_replace(&f, "10", "20", true, true);
+        assert!(!res.committed);
+        assert!(res.dry_run);
+        let diff = res.diff.expect("dry_run must include unified diff");
+        assert!(diff.contains("-    10"), "{}", diff);
+        assert!(diff.contains("+    20"), "{}", diff);
+        assert_eq!(fs::read_to_string(&f).unwrap(), orig);
+
+        let _ = fs::remove_file(&f);
     }
 }

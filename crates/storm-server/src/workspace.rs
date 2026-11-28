@@ -169,15 +169,32 @@ impl WorkspaceIndex {
             fs::canonicalize(&joined)
                 .map_err(|e| format!("Failed to canonicalize '{}': {}", input, e))?
         } else {
-            let parent = joined
-                .parent()
-                .ok_or_else(|| "Invalid path with no parent directory".to_string())?;
-            let canon_parent = fs::canonicalize(parent)
-                .map_err(|e| format!("Parent directory does not exist for '{}': {}", input, e))?;
-            let fname = joined
-                .file_name()
-                .ok_or_else(|| "Invalid path with no file name".to_string())?;
-            canon_parent.join(fname)
+            // Walk up to the nearest existing ancestor so new nested directories can be
+            // created safely while still preventing symlink escapes outside workspace root.
+            let mut ancestor = joined.as_path();
+            let mut missing_tail: Vec<&std::ffi::OsStr> = Vec::new();
+            while !ancestor.exists() {
+                let fname = ancestor
+                    .file_name()
+                    .ok_or_else(|| format!("Invalid path '{}'", input))?;
+                missing_tail.push(fname);
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| format!("No existing ancestor directory for '{}'", input))?;
+            }
+            let mut canon = fs::canonicalize(ancestor)
+                .map_err(|e| format!("Failed to canonicalize ancestor for '{}': {}", input, e))?;
+            if !canon.starts_with(&self.canonical_root) {
+                return Err(format!(
+                    "Security violation: '{}' resolves outside workspace root '{}'",
+                    input,
+                    self.canonical_root.display()
+                ));
+            }
+            for seg in missing_tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            canon
         };
 
         if !resolved.starts_with(&self.canonical_root) {
