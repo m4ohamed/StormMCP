@@ -1,6 +1,6 @@
 {
   "name": "storm-mcp",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Tree-Sitter AST, budget-bounded context packing, and atomic compiler-gated editing MCP server for AI coding agents",
   "license": "MIT",
   "repository": {

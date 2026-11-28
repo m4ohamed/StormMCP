@@ -160,11 +160,13 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_git_context_pack",
                 "annotations": ro_local,
-                "description": "Git-Aware Multi-Seed Context Packer: inspects `git status --porcelain` for modified source files, seeds Personalized PageRank across all changed files, and packs the optimal PR/debug context strictly within `budgetTokens`.",
+                "description": "Git-Aware Multi-Seed Context Packer: inspects `git status --porcelain` for modified source files and packs them with fair-share seed budgeting plus direct 1-hop dependency neighbours (`hopCap=3` default) strictly within `budgetTokens`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "budgetTokens": { "type": "integer", "description": "Maximum token budget (default: 6000)" }
+                        "budgetTokens": { "type": "integer", "description": "Maximum token budget (default: 6000)" },
+                        "hopCap": { "type": "integer", "description": "Max direct 1-hop dependency neighbours to pack as signatures (default: 3; set 0 for modified files only)" },
+                        "seedFull": { "type": "string", "description": "Seed rendering mode: 'first' (default, first modified file full, rest signatures) or 'all'" }
                     }
                 }
             },

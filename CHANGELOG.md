@@ -2,6 +2,12 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.5.0] - 2026-11-28
+- **Unity / C# Type-Reference Graph Edges (`storm-server`):** Added lightweight type-reference edge extraction for C#/Unity scripts sharing the same or global namespace without explicit `using` directives, matching declared `class`/`interface`/`struct`/`enum`/`record` identifiers while skipping comments and string/char literals (covered by a new unit test).
+- **1-Hop Git Context Packing (`storm-server`):** Upgraded `storm_git_context_pack` from PPR multi-seed to `pack_context_hop1` with fair-share seed budgeting and optional `hopCap` (default `3`) and `seedFull` (`"first"` default or `"all"`) parameters.
+- **Unified Transactional Edit Gate (`storm-server`):** Consolidated `verify: "check"`, semantic rollback, `EditJournal` recording, and incremental re-indexing across `storm_edit_tx`, `storm_edit_symbol`, and `storm_edit_batch` into a single `CommitOutcome` + `finalize_edit_tx` pipeline.
+- **Modularized `storm-spectral` Crate:** Split the 1,267-line `crates/storm-spectral/src/lib.rs` into focused submodules (`graph.rs`, `packer.rs`, `spectral.rs`, `clones.rs`, `math.rs`, and `lib.rs`) while preserving the full public API.
+
 ## [0.4.3] - 2026-11-28
 - **Unity / C# Native AST Support (`storm-ast`):** Added `tree-sitter-c-sharp` (`0.23`) grammar support for `.cs` files, extracting `class`, `struct`, `interface`, `enum`, `record`, `method`, `constructor`, `property`, and `using` directives with full syntax-error verification.
 - **Unity Workspace Filtering (`storm-server`):** Automatically ignores Unity auto-generated/cache directories (`Library`, `Temp`, `Obj`/`obj`, `bin`, `Logs`, `UserSettings`, `MemoryCaptures`, `Recordings`) during indexing.

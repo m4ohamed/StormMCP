@@ -157,7 +157,9 @@ impl WorkspaceIndex {
 
     pub fn build_dependency_graph(&self) -> CodeGraph {
         let mut stem_map: HashMap<String, Vec<String>> = HashMap::new();
-        for rel in self.files.keys() {
+        let mut csharp_type_map: HashMap<&str, Vec<&str>> = HashMap::new();
+
+        for (rel, (_, parsed)) in &self.files {
             let p = Path::new(rel);
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 if !matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") {
@@ -171,10 +173,27 @@ impl WorkspaceIndex {
                     }
                 }
             }
+
+            if parsed.language == SupportedLang::CSharp {
+                for sym in &parsed.symbols {
+                    if matches!(
+                        sym.kind.as_str(),
+                        "class" | "interface" | "struct" | "enum" | "record"
+                    ) && sym.name.len() >= 3
+                    {
+                        let entry = csharp_type_map.entry(sym.name.as_str()).or_default();
+                        if !entry.contains(&rel.as_str()) {
+                            entry.push(rel.as_str());
+                        }
+                    }
+                }
+            }
         }
+        // Drop overly ambiguous C# type names declared in more than 5 files to avoid graph noise.
+        csharp_type_map.retain(|_, files| files.len() <= 5);
 
         let mut adj: HashMap<String, Vec<String>> = HashMap::new();
-        for (rel, (_, parsed)) in &self.files {
+        for (rel, (content, parsed)) in &self.files {
             let mut targets = Vec::new();
             let mut seen = HashSet::new();
             for imp in &parsed.imports {
@@ -188,6 +207,21 @@ impl WorkspaceIndex {
                     }
                 }
             }
+
+            // Unity/C# scripts in the same (or global) namespace reference sibling types
+            // without explicit `using` directives; add lightweight type-reference edges.
+            if parsed.language == SupportedLang::CSharp && !csharp_type_map.is_empty() {
+                for ident in scan_csharp_code_identifiers(content) {
+                    if let Some(candidates) = csharp_type_map.get(ident) {
+                        for &cand in candidates {
+                            if cand != rel.as_str() && seen.insert(cand.to_string()) {
+                                targets.push(cand.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
             adj.insert(rel.clone(), targets);
         }
 
@@ -209,6 +243,99 @@ impl WorkspaceIndex {
             })
             .collect()
     }
+}
+
+/// Yields ASCII identifiers (`len >= 3`) from C# source code while skipping
+/// line comments (`//`), block comments (`/* ... */`), string literals (`"..."`, `@"..."`),
+/// and character literals (`'...'`) to prevent spurious type-reference edges.
+fn scan_csharp_code_identifiers(src: &str) -> Vec<&str> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut idents = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment: // ...
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: /* ... */
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Verbatim string literal: @"..." (escaped quotes are "")
+        if b == b'@' && i + 1 < len && bytes[i + 1] == b'"' {
+            i += 2;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Regular string literal: "..."
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Character literal: '...'
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Identifier token
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start >= 3 {
+                idents.push(&src[start..i]);
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    idents
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -361,6 +488,47 @@ mod tests {
         let idx = WorkspaceIndex::new(tmp.clone());
         assert!(idx.files.contains_key("Assets/Scripts/PlayerController.cs"));
         assert!(!idx.files.contains_key("Library/PackageCache/Generated.cs"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_csharp_type_reference_edges_without_using_directive() {
+        let tmp = std::env::temp_dir().join("storm_ws_unity_type_edges_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Assets/Scripts")).unwrap();
+        fs::write(
+            tmp.join("Assets/Scripts/PlayerHealth.cs"),
+            "public interface IDamageable { void ApplyDamage(int amount); }\npublic class PlayerHealth : IDamageable { public void ApplyDamage(int amount) {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("Assets/Scripts/EnemyAI.cs"),
+            "public class EnemyAI { public PlayerHealth target; public void Hit(IDamageable d) { d.ApplyDamage(10); } }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("Assets/Scripts/CommentOnly.cs"),
+            "// Mentions PlayerHealth and IDamageable only in comments\npublic class CommentOnly { public string Note = \"PlayerHealth\"; }\n",
+        )
+        .unwrap();
+
+        let idx = WorkspaceIndex::new(tmp.clone());
+        let graph = idx.build_dependency_graph();
+        let idx_of = |name: &str| graph.nodes.iter().position(|n| n == name).unwrap();
+
+        let enemy = idx_of("Assets/Scripts/EnemyAI.cs");
+        let health = idx_of("Assets/Scripts/PlayerHealth.cs");
+        let comment_only = idx_of("Assets/Scripts/CommentOnly.cs");
+
+        assert!(
+            graph.out_edges[enemy].contains(&health),
+            "expected EnemyAI.cs -> PlayerHealth.cs type-reference edge"
+        );
+        assert!(
+            !graph.out_edges[comment_only].contains(&health),
+            "comments and strings must not create type-reference edges"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

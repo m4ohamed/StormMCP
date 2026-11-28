@@ -7,6 +7,7 @@ use protocol::{
     JsonRpcResponse,
 };
 use runner::run_command_with_timeout;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,7 +17,7 @@ use std::time::Duration;
 use storm_ast::parse_source;
 use storm_editor::{
     apply_symbol_replace, apply_transactional_batch, apply_transactional_replace, restore_files,
-    BatchEditItem, EditJournal, JournalFileSnapshot,
+    BatchEditItem, BatchTxResult, EditJournal, JournalFileSnapshot, TxEditResult,
 };
 use storm_spectral::detect_jl_semantic_clones;
 use workspace::WorkspaceIndex;
@@ -28,6 +29,95 @@ enum VerifyMode {
     None,
     Syntax,
     Check,
+}
+
+trait CommitOutcome: Serialize {
+    fn is_committed(&self) -> bool;
+    fn append_gate_passed(&mut self, preset: &str);
+    fn mark_semantic_rollback(&mut self, err_msg: String);
+    fn set_tx_id(&mut self, tx_id: String);
+}
+
+impl CommitOutcome for TxEditResult {
+    fn is_committed(&self) -> bool {
+        self.committed
+    }
+
+    fn append_gate_passed(&mut self, preset: &str) {
+        self.message = format!("{} Semantic gate '{}' passed.", self.message, preset);
+    }
+
+    fn mark_semantic_rollback(&mut self, err_msg: String) {
+        self.committed = false;
+        self.rolled_back = true;
+        self.message = err_msg;
+    }
+
+    fn set_tx_id(&mut self, tx_id: String) {
+        self.tx_id = Some(tx_id);
+    }
+}
+
+impl CommitOutcome for BatchTxResult {
+    fn is_committed(&self) -> bool {
+        self.committed
+    }
+
+    fn append_gate_passed(&mut self, preset: &str) {
+        self.message = format!("{} Semantic gate '{}' passed.", self.message, preset);
+    }
+
+    fn mark_semantic_rollback(&mut self, err_msg: String) {
+        self.committed = false;
+        self.rolled_back = true;
+        self.files_modified = 0;
+        self.message = err_msg;
+    }
+
+    fn set_tx_id(&mut self, tx_id: String) {
+        self.tx_id = Some(tx_id);
+    }
+}
+
+fn err_json<T: Serialize>(value: &T) -> Value {
+    json!({
+        "isError": true,
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
+        }]
+    })
+}
+
+fn finalize_edit_tx<T: CommitOutcome>(
+    tool_name: &str,
+    mut res: T,
+    mode: VerifyMode,
+    args: &Value,
+    snapshots: Vec<JournalFileSnapshot>,
+    index: &mut WorkspaceIndex,
+    journal: &mut EditJournal,
+) -> Value {
+    if !res.is_committed() {
+        return err_json(&res);
+    }
+    if mode == VerifyMode::Check {
+        match run_semantic_gate(&index.root, args) {
+            Ok(preset) => res.append_gate_passed(&preset),
+            Err(err_msg) => {
+                if !snapshots.is_empty() {
+                    let _ = restore_files(&snapshots);
+                }
+                res.mark_semantic_rollback(err_msg);
+                return err_json(&res);
+            }
+        }
+    }
+    if !snapshots.is_empty() {
+        res.set_tx_id(journal.record(tool_name, snapshots));
+    }
+    index.sync_incremental();
+    ok_json(&res)
 }
 
 fn parse_verify_mode(args: &Value) -> Result<VerifyMode, String> {
@@ -326,59 +416,23 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let before_snapshot = fs::read_to_string(&abs).ok().map(|before_content| {
-                vec![JournalFileSnapshot {
-                    path: abs.clone(),
-                    before_content,
-                }]
-            });
+            let snapshots = fs::read_to_string(&abs)
+                .ok()
+                .map(|before_content| {
+                    vec![JournalFileSnapshot {
+                        path: abs.clone(),
+                        before_content,
+                    }]
+                })
+                .unwrap_or_default();
 
-            let mut res = apply_transactional_replace(
+            let res = apply_transactional_replace(
                 &abs,
                 old_text,
                 new_text,
                 mode != VerifyMode::None,
             );
-            if res.committed {
-                if mode == VerifyMode::Check {
-                    match run_semantic_gate(&index.root, args) {
-                        Ok(preset) => {
-                            res.message = format!(
-                                "{} Semantic gate '{}' passed.",
-                                res.message, preset
-                            );
-                        }
-                        Err(err_msg) => {
-                            if let Some(snaps) = before_snapshot.as_ref() {
-                                let _ = restore_files(snaps);
-                            }
-                            res.committed = false;
-                            res.rolled_back = true;
-                            res.message = err_msg;
-                            return json!({
-                                "isError": true,
-                                "content": [{
-                                    "type": "text",
-                                    "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-                                }]
-                            });
-                        }
-                    }
-                }
-                if let Some(snaps) = before_snapshot {
-                    res.tx_id = Some(journal.record("storm_edit_tx", snaps));
-                }
-                index.sync_incremental();
-                ok_json(&res)
-            } else {
-                json!({
-                    "isError": true,
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-                    }]
-                })
-            }
+            finalize_edit_tx("storm_edit_tx", res, mode, args, snapshots, index, journal)
         }
         "storm_edit_symbol" => {
             let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
@@ -399,59 +453,31 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let before_snapshot = fs::read_to_string(&abs).ok().map(|before_content| {
-                vec![JournalFileSnapshot {
-                    path: abs.clone(),
-                    before_content,
-                }]
-            });
+            let snapshots = fs::read_to_string(&abs)
+                .ok()
+                .map(|before_content| {
+                    vec![JournalFileSnapshot {
+                        path: abs.clone(),
+                        before_content,
+                    }]
+                })
+                .unwrap_or_default();
 
-            let mut res = apply_symbol_replace(
+            let res = apply_symbol_replace(
                 &abs,
                 sym_name,
                 new_src,
                 mode != VerifyMode::None,
             );
-            if res.committed {
-                if mode == VerifyMode::Check {
-                    match run_semantic_gate(&index.root, args) {
-                        Ok(preset) => {
-                            res.message = format!(
-                                "{} Semantic gate '{}' passed.",
-                                res.message, preset
-                            );
-                        }
-                        Err(err_msg) => {
-                            if let Some(snaps) = before_snapshot.as_ref() {
-                                let _ = restore_files(snaps);
-                            }
-                            res.committed = false;
-                            res.rolled_back = true;
-                            res.message = err_msg;
-                            return json!({
-                                "isError": true,
-                                "content": [{
-                                    "type": "text",
-                                    "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-                                }]
-                            });
-                        }
-                    }
-                }
-                if let Some(snaps) = before_snapshot {
-                    res.tx_id = Some(journal.record("storm_edit_symbol", snaps));
-                }
-                index.sync_incremental();
-                ok_json(&res)
-            } else {
-                json!({
-                    "isError": true,
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-                    }]
-                })
-            }
+            finalize_edit_tx(
+                "storm_edit_symbol",
+                res,
+                mode,
+                args,
+                snapshots,
+                index,
+                journal,
+            )
         }
         "storm_git_context_pack" => {
             index.sync_incremental();
@@ -460,6 +486,11 @@ fn handle_tool_call(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(6000)
                 .clamp(256, 32_000) as usize;
+            let hop_cap = args
+                .get("hopCap")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3) as usize;
+            let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
 
             let git_out = match run_command_with_timeout(
                 "git",
@@ -481,7 +512,7 @@ fn handle_tool_call(
             for line in git_out.lines() {
                 if line.len() > 3 {
                     let p = line[3..].trim().replace('\\', "/");
-                    if index.files.contains_key(&p) {
+                    if index.files.contains_key(&p) && !modified.contains(&p) {
                         modified.push(p);
                     }
                 }
@@ -494,7 +525,7 @@ fn handle_tool_call(
             }
             let graph = index.build_dependency_graph();
             let items = index.context_items();
-            let report = graph.pack_context_multi_seed(&modified, &items, budget);
+            let report = graph.pack_context_hop1(&modified, &items, budget, hop_cap, first_only);
             ok_json(&report)
         }
         "storm_edit_batch" => {
@@ -535,46 +566,16 @@ fn handle_tool_call(
                 });
             }
 
-            let mut res = apply_transactional_batch(&items, mode != VerifyMode::None);
-            if res.committed {
-                if mode == VerifyMode::Check {
-                    match run_semantic_gate(&index.root, args) {
-                        Ok(preset) => {
-                            res.message = format!(
-                                "{} Semantic gate '{}' passed.",
-                                res.message, preset
-                            );
-                        }
-                        Err(err_msg) => {
-                            let _ = restore_files(&snapshots);
-                            res.committed = false;
-                            res.rolled_back = true;
-                            res.files_modified = 0;
-                            res.message = err_msg;
-                            return json!({
-                                "isError": true,
-                                "content": [{
-                                    "type": "text",
-                                    "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-                                }]
-                            });
-                        }
-                    }
-                }
-                if !snapshots.is_empty() {
-                    res.tx_id = Some(journal.record("storm_edit_batch", snapshots));
-                }
-                index.sync_incremental();
-                ok_json(&res)
-            } else {
-                json!({
-                    "isError": true,
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-                    }]
-                })
-            }
+            let res = apply_transactional_batch(&items, mode != VerifyMode::None);
+            finalize_edit_tx(
+                "storm_edit_batch",
+                res,
+                mode,
+                args,
+                snapshots,
+                index,
+                journal,
+            )
         }
         "storm_undo" => {
             let tx_id = args.get("txId").and_then(|v| v.as_str());
@@ -583,13 +584,7 @@ fn handle_tool_call(
                 index.sync_incremental();
                 ok_json(&res)
             } else {
-                json!({
-                    "isError": true,
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-                    }]
-                })
+                err_json(&res)
             }
         }
         "storm_verify_syntax" => {
