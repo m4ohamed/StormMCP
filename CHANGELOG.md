@@ -2,6 +2,14 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.6.0] - 2026-11-28
+- **Reliability Gate (`storm-editor`, `storm-server`):** Eliminated all silent rollback failures in `restore_files`, `apply_transactional_batch`, and `finalize_edit_tx`; recorded transactions in `EditJournal` **before** running `verify: "check"` (discarding only on 100% rollback, retaining `tx_id` for `storm_undo` on partial failure); upgraded `runner.rs` to terminate the entire child process tree on timeout (`process_group(0)` + `kill -9 -pid` on Unix, `taskkill /T /F` on Windows); added 4 fault-injection tests.
+- **Release Integrity (`npm`):** Pinned `npm/bin/storm-mcp.js` downloads to `releases/download/v${VERSION}` instead of floating `latest` and enforced `SHA-256` verification against `SHA256SUMS.txt`.
+- **Smart Code Search (`storm_search_code`, 17th MCP Tool):** Added linear-time ReDoS-safe Rust `regex` + literal search over `.gitignore`-filtered workspace files (zero shell execution) with `extensions`, `include`, `exclude`, `excludeTests`, `contextLines`, `maxResults`, and strict `budgetTokens` caps.
+- **`.gitignore`-Aware Indexing (`storm-server`):** Upgraded workspace traversal to `ignore::WalkBuilder` so `.gitignore` and `.ignore` rules are respected automatically during indexing and search.
+- **Multiline Structural AST Signatures (`storm-ast`):** Upgraded `AstSymbol.signature` to extract complete multiline declaration headers (generics, `where` clauses, parameters, return types, base classes/interfaces) up to the body without leaking implementation code.
+- **Test Filtering (`excludeTests`):** Added `excludeTests` option to `storm_pack_context`, `storm_git_context_pack`, and `storm_search_code` to keep test files out of neighbour slices while preserving explicitly requested seeds.
+
 ## [0.5.0] - 2026-11-28
 - **Unity / C# Type-Reference Graph Edges (`storm-server`):** Added lightweight type-reference edge extraction for C#/Unity scripts sharing the same or global namespace without explicit `using` directives, matching declared `class`/`interface`/`struct`/`enum`/`record` identifiers while skipping comments and string/char literals (covered by a new unit test).
 - **1-Hop Git Context Packing (`storm-server`):** Upgraded `storm_git_context_pack` from PPR multi-seed to `pack_context_hop1` with fair-share seed budgeting and optional `hopCap` (default `3`) and `seedFull` (`"first"` default or `"all"`) parameters.

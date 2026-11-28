@@ -159,13 +159,14 @@ fn initialize_ping_and_tool_list() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names.len(), 16, "tool count changed: {names:?}");
+    assert_eq!(names.len(), 17, "tool count changed: {names:?}");
     for expected in [
         "storm_edit_tx",
         "storm_edit_batch",
         "storm_edit_symbol",
         "storm_undo",
         "storm_pack_context",
+        "storm_search_code",
         "storm_read_slice",
     ] {
         assert!(names.iter().any(|n| n == expected), "missing {expected}");

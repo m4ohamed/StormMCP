@@ -6,10 +6,11 @@ use protocol::{
     err_text, ok_json, prompt_definitions, resource_definitions, tool_definitions, JsonRpcRequest,
     JsonRpcResponse,
 };
+use regex::RegexBuilder;
 use runner::run_command_with_timeout;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,8 @@ use storm_editor::{
     apply_symbol_replace, apply_transactional_batch, apply_transactional_replace, restore_files,
     BatchEditItem, BatchTxResult, EditJournal, JournalFileSnapshot, TxEditResult,
 };
-use storm_spectral::detect_jl_semantic_clones;
-use workspace::WorkspaceIndex;
+use storm_spectral::{detect_jl_semantic_clones, estimate_tokens};
+use workspace::{is_test_path, WorkspaceIndex};
 
 const MAX_OUTPUT_BYTES: usize = 60_000;
 
@@ -282,6 +283,172 @@ fn cap_tool_result(mut result: Value) -> Value {
     result
 }
 
+fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
+    index.sync_incremental();
+    let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
+        return err_text("Missing required argument: query");
+    };
+    if query.is_empty() {
+        return err_text("Argument 'query' must not be empty.");
+    }
+
+    let is_regex = args
+        .get("isRegex")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let case_sensitive = args
+        .get("caseSensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let exclude_tests = args
+        .get("excludeTests")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_results = args
+        .get("maxResults")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(40)
+        .clamp(1, 200) as usize;
+    let budget_tokens = args
+        .get("budgetTokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3000)
+        .clamp(256, 16_000) as usize;
+    let context_lines = args
+        .get("contextLines")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .clamp(0, 3) as usize;
+
+    let extensions: Vec<String> = parse_string_array(args, "extensions")
+        .into_iter()
+        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+        .collect();
+    let include_filters = parse_string_array(args, "include");
+    let exclude_filters = parse_string_array(args, "exclude");
+
+    let pattern = if is_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let re = match RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => return err_text(format!("Invalid search pattern '{}': {}", query, e)),
+    };
+
+    // Rank primary non-test files with shallower paths before deeply nested or test files.
+    let mut file_keys: Vec<&String> = index
+        .files
+        .keys()
+        .filter(|rel| {
+            if exclude_tests && is_test_path(rel) {
+                return false;
+            }
+            if !extensions.is_empty() {
+                let ext = Path::new(rel)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !extensions.iter().any(|wanted| wanted == &ext) {
+                    return false;
+                }
+            }
+            if !include_filters.is_empty()
+                && !include_filters.iter().any(|inc| rel.contains(inc.as_str()))
+            {
+                return false;
+            }
+            if exclude_filters.iter().any(|exc| rel.contains(exc.as_str())) {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    file_keys.sort_by(|a, b| {
+        is_test_path(a)
+            .cmp(&is_test_path(b))
+            .then_with(|| a.matches('/').count().cmp(&b.matches('/').count()))
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut matches = Vec::new();
+    let mut matched_files: HashSet<&str> = HashSet::new();
+    let mut used_tokens = 0usize;
+    let mut truncated = false;
+
+    'outer: for rel in file_keys {
+        let Some((content, _)) = index.files.get(rel) else {
+            continue;
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if let Some(m) = re.find(line) {
+                let snippet: String = line.trim().chars().take(240).collect();
+                let mut entry = json!({
+                    "file": rel,
+                    "line": idx + 1,
+                    "column": m.start() + 1,
+                    "snippet": snippet
+                });
+                let mut entry_tokens = estimate_tokens(rel) + estimate_tokens(&snippet) + 12;
+
+                if context_lines > 0 {
+                    let lo = idx.saturating_sub(context_lines);
+                    let hi = (idx + context_lines + 1).min(lines.len());
+                    let ctx: Vec<String> = (lo..hi)
+                        .map(|li| format!("{:4} | {}", li + 1, lines[li]))
+                        .collect();
+                    let ctx_joined = ctx.join("\n");
+                    entry_tokens += estimate_tokens(&ctx_joined);
+                    entry["context"] = Value::String(ctx_joined);
+                }
+
+                if matches.len() >= max_results
+                    || (used_tokens + entry_tokens > budget_tokens && !matches.is_empty())
+                {
+                    truncated = true;
+                    break 'outer;
+                }
+
+                used_tokens += entry_tokens;
+                matched_files.insert(rel.as_str());
+                matches.push(entry);
+            }
+        }
+    }
+
+    ok_json(&json!({
+        "query": query,
+        "isRegex": is_regex,
+        "totalMatches": matches.len(),
+        "filesMatched": matched_files.len(),
+        "usedTokens": used_tokens,
+        "budgetTokens": budget_tokens,
+        "truncated": truncated,
+        "matches": matches
+    }))
+}
+
 fn handle_tool_call(
     name: &str,
     args: &Value,
@@ -320,9 +487,13 @@ fn handle_tool_call(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(4000)
                 .clamp(256, 32_000) as usize;
+            let exclude_tests = args
+                .get("excludeTests")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let graph = index.build_dependency_graph();
-            let items = index.context_items();
+            let mut items = index.context_items();
             let mut seeds: Vec<String> = vec![target.to_string()];
             if let Some(extra) = args.get("seedFiles").and_then(|v| v.as_array()) {
                 for e in extra.iter().filter_map(|v| v.as_str()) {
@@ -330,6 +501,9 @@ fn handle_tool_call(
                         seeds.push(e.to_string());
                     }
                 }
+            }
+            if exclude_tests {
+                items.retain(|rel, _| seeds.iter().any(|s| s == rel) || !is_test_path(rel));
             }
             let report = if let Some(cap) = args.get("hopCap").and_then(|v| v.as_u64()) {
                 let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
@@ -386,6 +560,7 @@ fn handle_tool_call(
             matches.truncate(60);
             ok_json(&json!({ "query": query, "count": matches.len(), "matches": matches }))
         }
+        "storm_search_code" => handle_search_code(args, index),
         "storm_read_slice" => {
             let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
                 return err_text("Missing required argument: filePath");
@@ -525,6 +700,10 @@ fn handle_tool_call(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(3) as usize;
             let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
+            let exclude_tests = args
+                .get("excludeTests")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let git_out = match run_command_with_timeout(
                 "git",
@@ -558,7 +737,10 @@ fn handle_tool_call(
                 }));
             }
             let graph = index.build_dependency_graph();
-            let items = index.context_items();
+            let mut items = index.context_items();
+            if exclude_tests {
+                items.retain(|rel, _| modified.iter().any(|s| s == rel) || !is_test_path(rel));
+            }
             let report = graph.pack_context_hop1(&modified, &items, budget, hop_cap, first_only);
             ok_json(&report)
         }
@@ -993,6 +1175,96 @@ mod tests {
         let retry = journal.undo(Some(retained_tx));
         assert!(!retry.undone);
         assert!(!retry.message.contains("not found"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_search_code_filters_regex_extensions_and_respects_budget() {
+        let tmp = std::env::temp_dir().join("storm_search_code_v060");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("tests")).unwrap();
+        fs::write(
+            tmp.join("src/auth.rs"),
+            "pub fn verify_token(tok: &str) -> bool {\n    !tok.is_empty()\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("tests/auth_test.rs"),
+            "#[test]\nfn test_verify_token() { assert!(verify_token(\"abc\")); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/player.cs"),
+            "public class Player { void verify_token() {} }\n",
+        )
+        .unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        let res = handle_tool_call(
+            "storm_search_code",
+            &json!({
+                "query": "verify_[a-z]+",
+                "isRegex": true,
+                "extensions": ["rs"],
+                "excludeTests": true
+            }),
+            &mut index,
+            &mut journal,
+        );
+        let payload: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["totalMatches"], 1);
+        assert_eq!(payload["matches"][0]["file"], "src/auth.rs");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_pack_context_exclude_tests_skips_test_neighbors() {
+        let tmp = std::env::temp_dir().join("storm_pack_exclude_tests_v060");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("tests")).unwrap();
+        fs::write(tmp.join("src/auth.rs"), "pub fn login() -> bool { true }\n").unwrap();
+        fs::write(
+            tmp.join("src/api.rs"),
+            "use crate::auth;\npub fn handle() { auth::login(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("tests/auth_test.rs"),
+            "use crate::auth;\n#[test] fn t() { auth::login(); }\n",
+        )
+        .unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        let res = handle_tool_call(
+            "storm_pack_context",
+            &json!({
+                "targetFile": "src/auth.rs",
+                "excludeTests": true,
+                "budgetTokens": 4000
+            }),
+            &mut index,
+            &mut journal,
+        );
+        let payload: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let files: Vec<&str> = payload["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["file"].as_str().unwrap())
+            .collect();
+        assert!(files.contains(&"src/auth.rs"));
+        assert!(files.contains(&"src/api.rs"));
+        assert!(!files.contains(&"tests/auth_test.rs"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

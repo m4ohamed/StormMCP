@@ -1,3 +1,4 @@
+use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +27,41 @@ const IGNORED_DIRS: &[&str] = &[
     "MemoryCaptures",
     "Recordings",
 ];
+
+/// Returns true if a workspace-relative path looks like a test file across
+/// Rust, Dart/Flutter, JS/TS, Python, C/C++, and C#/Unity conventions.
+pub fn is_test_path(rel: &str) -> bool {
+    let normalized = rel.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts.len() > 1 {
+        for dir in &parts[..parts.len() - 1] {
+            let lower = dir.to_ascii_lowercase();
+            if matches!(lower.as_str(), "test" | "tests" | "__tests__" | "spec" | "specs") {
+                return true;
+            }
+        }
+    }
+    let file_name = parts.last().copied().unwrap_or("");
+    let lower_file = file_name.to_ascii_lowercase();
+    if lower_file.starts_with("test_")
+        || lower_file.contains(".test.")
+        || lower_file.contains(".spec.")
+    {
+        return true;
+    }
+    if let Some(stem) = Path::new(file_name).file_stem().and_then(|s| s.to_str()) {
+        let lower_stem = stem.to_ascii_lowercase();
+        if lower_stem.ends_with("_test")
+            || lower_stem.ends_with("_tests")
+            || lower_stem.ends_with("_spec")
+            || stem.ends_with("Test")
+            || stem.ends_with("Tests")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 pub struct WorkspaceIndex {
     pub root: PathBuf,
@@ -394,29 +430,45 @@ fn extract_import_segments(import_stmt: &str) -> Vec<String> {
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) => {
-            errors.push(format!("{}: {}", dir.display(), e));
-            return;
-        }
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if ft.is_dir() {
-            if !IGNORED_DIRS.contains(&name_str.as_ref()) && !name_str.starts_with('.') {
-                collect_files(&path, out, errors);
+    let walker = WalkBuilder::new(dir)
+        .hidden(true)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .ignore(true)
+        .require_git(false)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
             }
-        } else if ft.is_file() && SupportedLang::from_path(&path) != SupportedLang::Unknown {
-            out.push(path);
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                let name = entry.file_name().to_string_lossy();
+                return !IGNORED_DIRS.contains(&name.as_ref()) && !name.starts_with('.');
+            }
+            true
+        })
+        .build();
+
+    for entry_res in walker {
+        match entry_res {
+            Ok(entry) => {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let Some(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let path = entry.into_path();
+                if SupportedLang::from_path(&path) != SupportedLang::Unknown {
+                    out.push(path);
+                }
+            }
+            Err(e) => {
+                errors.push(e.to_string());
+            }
         }
     }
 }
@@ -531,5 +583,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn respects_gitignore_during_workspace_indexing() {
+        let tmp = std::env::temp_dir().join("storm_ws_gitignore_v060");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("generated")).unwrap();
+        fs::write(tmp.join(".gitignore"), "generated/\n*.gen.rs\n").unwrap();
+        fs::write(tmp.join("src/app.rs"), "pub fn run() {}\n").unwrap();
+        fs::write(tmp.join("src/schema.gen.rs"), "pub fn gen() {}\n").unwrap();
+        fs::write(tmp.join("generated/auto.rs"), "pub fn auto() {}\n").unwrap();
+
+        let idx = WorkspaceIndex::new(tmp.clone());
+        assert!(idx.files.contains_key("src/app.rs"));
+        assert!(!idx.files.contains_key("src/schema.gen.rs"));
+        assert!(!idx.files.contains_key("generated/auto.rs"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_test_paths_across_languages() {
+        assert!(is_test_path("tests/e2e.rs"));
+        assert!(is_test_path("crates/foo/src/bar_test.rs"));
+        assert!(is_test_path("src/App.test.tsx"));
+        assert!(is_test_path("src/api.spec.ts"));
+        assert!(is_test_path("Assets/Tests/PlayerTests.cs"));
+        assert!(is_test_path("python/test_client.py"));
+
+        assert!(!is_test_path("src/main.rs"));
+        assert!(!is_test_path("src/contest.rs"));
+        assert!(!is_test_path("Assets/Scripts/PlayerController.cs"));
     }
 }

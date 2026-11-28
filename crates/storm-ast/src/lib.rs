@@ -289,16 +289,7 @@ fn walk_node(
 
     if let Some(skind) = symbol_kind {
         let name = extract_symbol_name(node, bytes).unwrap_or_else(|| "<anonymous>".to_string());
-        let first_line = node
-            .utf8_text(bytes)
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(140)
-            .collect();
+        let signature = extract_structural_signature(node, bytes);
         symbols.push(AstSymbol {
             name,
             kind: skind.to_string(),
@@ -306,7 +297,7 @@ fn walk_node(
             end_line: node.end_position().row + 1,
             start_byte: node.start_byte(),
             end_byte: node.end_byte(),
-            signature: first_line,
+            signature,
         });
     }
 
@@ -314,6 +305,56 @@ fn walk_node(
     for child in node.children(&mut cursor) {
         walk_node(child, bytes, lang, symbols, imports, errors);
     }
+}
+
+/// Extracts the full structural declaration header from the AST node (spanning multiple
+/// lines when generics, `where` clauses, parameters, or base interfaces wrap), stopping
+/// strictly before the implementation body and normalizing whitespace to a compact single line.
+fn extract_structural_signature(node: Node, bytes: &[u8]) -> String {
+    let start = node.start_byte();
+    let mut header_end = node.end_byte();
+
+    if let Some(body) = node.child_by_field_name("body") {
+        if body.start_byte() > start {
+            header_end = body.start_byte();
+        }
+    } else {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if matches!(
+                child.kind(),
+                "block"
+                    | "declaration_list"
+                    | "class_body"
+                    | "field_declaration_list"
+                    | "enum_variant_list"
+                    | "compound_statement"
+                    | "function_body"
+                    | "statement_block"
+                    | "accessor_list"
+                    | "suite"
+            ) && child.start_byte() > start
+            {
+                header_end = child.start_byte();
+                break;
+            }
+        }
+    }
+
+    let raw = std::str::from_utf8(&bytes[start..header_end]).unwrap_or("");
+    let trimmed = if header_end == node.end_byte() {
+        // Fallback when grammar has no explicit body child: stop before `{` if present.
+        raw.split('{').next().unwrap_or(raw)
+    } else {
+        raw
+    };
+
+    let collapsed = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = collapsed.trim_end_matches('{').trim();
+    cleaned.chars().take(260).collect()
 }
 
 fn is_js_dynamic_or_cjs_import(node: Node, bytes: &[u8], lang: SupportedLang) -> bool {
@@ -420,13 +461,21 @@ mod tests {
         assert!(p_dart.syntax_errors.is_empty());
         assert_eq!(p_dart.imports.len(), 1);
         assert!(p_dart.imports[0].contains("package:flutter/material.dart"));
-        assert!(p_dart.symbols.iter().any(|s| s.name == "HomeScreen" && s.kind == "class"));
+        assert!(p_dart
+            .symbols
+            .iter()
+            .any(|s| s.name == "HomeScreen" && s.kind == "class"));
         assert_eq!(
-            p_dart.symbols.iter().filter(|s| s.name == "buildUi").count(),
+            p_dart
+                .symbols
+                .iter()
+                .filter(|s| s.name == "buildUi")
+                .count(),
             1
         );
 
-        let js = "import { helper } from './helper.js';\nexport class Service { run() { return 1; } }\n";
+        let js =
+            "import { helper } from './helper.js';\nexport class Service { run() { return 1; } }\n";
         let p_js = parse_source(Path::new("src/service.js"), js);
         assert_eq!(p_js.language, SupportedLang::JavaScript);
         assert!(p_js.syntax_errors.is_empty());
@@ -440,8 +489,14 @@ mod tests {
         assert_eq!(p_cpp.language, SupportedLang::Cpp);
         assert!(p_cpp.syntax_errors.is_empty());
         assert_eq!(p_cpp.imports.len(), 1);
-        assert!(p_cpp.symbols.iter().any(|s| s.name == "Vec2" && s.kind == "class"));
-        assert!(p_cpp.symbols.iter().any(|s| s.name == "add" && s.kind == "fn"));
+        assert!(p_cpp
+            .symbols
+            .iter()
+            .any(|s| s.name == "Vec2" && s.kind == "class"));
+        assert!(p_cpp
+            .symbols
+            .iter()
+            .any(|s| s.name == "add" && s.kind == "fn"));
         assert!(!p_cpp.symbols.iter().any(|s| s.name == "int"));
     }
 
@@ -467,10 +522,22 @@ async function load() { return import('./lazy.mjs'); }
         let parsed = parse_source(Path::new("lib/app.js"), js);
         assert_eq!(parsed.language, SupportedLang::JavaScript);
         assert!(parsed.syntax_errors.is_empty());
-        assert!(parsed.imports.iter().any(|i| i.contains("require('./router')")));
-        assert!(parsed.imports.iter().any(|i| i.contains("require('../utils.js')")));
-        assert!(parsed.imports.iter().any(|i| i.contains("export { handle } from './handler'")));
-        assert!(parsed.imports.iter().any(|i| i.contains("import('./lazy.mjs')")));
+        assert!(parsed
+            .imports
+            .iter()
+            .any(|i| i.contains("require('./router')")));
+        assert!(parsed
+            .imports
+            .iter()
+            .any(|i| i.contains("require('../utils.js')")));
+        assert!(parsed
+            .imports
+            .iter()
+            .any(|i| i.contains("export { handle } from './handler'")));
+        assert!(parsed
+            .imports
+            .iter()
+            .any(|i| i.contains("import('./lazy.mjs')")));
         assert!(!parsed.imports.iter().any(|i| i.contains("dynamicPath")));
         assert!(!parsed.imports.iter().any(|i| i.contains("customCall")));
     }
@@ -496,13 +563,89 @@ namespace MyGame.Player {
         assert!(parsed.syntax_errors.is_empty());
         assert!(parsed.imports.iter().any(|i| i.contains("UnityEngine")));
         assert!(parsed.imports.iter().any(|i| i.contains("MyGame.Combat")));
-        assert!(parsed.symbols.iter().any(|s| s.name == "PlayerController" && s.kind == "class"));
-        assert!(parsed.symbols.iter().any(|s| s.name == "IDamageable" && s.kind == "interface"));
-        assert!(parsed.symbols.iter().any(|s| s.name == "TakeDamage" && s.kind == "method"));
-        assert!(parsed.symbols.iter().any(|s| s.name == "Health" && s.kind == "property"));
+        assert!(parsed
+            .symbols
+            .iter()
+            .any(|s| s.name == "PlayerController" && s.kind == "class"));
+        assert!(parsed
+            .symbols
+            .iter()
+            .any(|s| s.name == "IDamageable" && s.kind == "interface"));
+        assert!(parsed
+            .symbols
+            .iter()
+            .any(|s| s.name == "TakeDamage" && s.kind == "method"));
+        assert!(parsed
+            .symbols
+            .iter()
+            .any(|s| s.name == "Health" && s.kind == "property"));
 
         let bad_cs = "public class Broken { public void Oops( { }";
         let bad = parse_source(Path::new("Assets/Scripts/Broken.cs"), bad_cs);
         assert!(!bad.syntax_errors.is_empty());
+    }
+
+    #[test]
+    fn extracts_multiline_structural_signatures_without_body() {
+        let rust_src = r#"
+pub fn compute<T>(
+    input: &T,
+    limit: usize,
+) -> Result<usize, String>
+where
+    T: Clone + Send,
+{
+    let secret_body_token = 42;
+    Ok(limit + secret_body_token)
+}
+"#;
+        let p_rs = parse_source(Path::new("src/compute.rs"), rust_src);
+        let rs_sym = p_rs.symbols.iter().find(|s| s.name == "compute").unwrap();
+        assert!(rs_sym.signature.contains("limit: usize"), "{}", rs_sym.signature);
+        assert!(
+            rs_sym.signature.contains("Result<usize, String>"),
+            "{}",
+            rs_sym.signature
+        );
+        assert!(rs_sym.signature.contains("T: Clone + Send"), "{}", rs_sym.signature);
+        assert!(
+            !rs_sym.signature.contains("secret_body_token"),
+            "body leaked into signature: {}",
+            rs_sym.signature
+        );
+
+        let cs_src = r#"
+public class PlayerController :
+    MonoBehaviour,
+    IDamageable
+{
+    public void Apply(
+        int damage,
+        string source
+    ) {
+        var hidden_impl = damage * 2;
+    }
+}
+"#;
+        let p_cs = parse_source(Path::new("Assets/Scripts/Player.cs"), cs_src);
+        let cls = p_cs
+            .symbols
+            .iter()
+            .find(|s| s.name == "PlayerController")
+            .unwrap();
+        assert!(cls.signature.contains("MonoBehaviour"), "{}", cls.signature);
+        assert!(cls.signature.contains("IDamageable"), "{}", cls.signature);
+        assert!(!cls.signature.contains("hidden_impl"), "{}", cls.signature);
+
+        let m = p_cs.symbols.iter().find(|s| s.name == "Apply").unwrap();
+        assert!(m.signature.contains("string source"), "{}", m.signature);
+        assert!(!m.signature.contains("hidden_impl"), "{}", m.signature);
+
+        let py_src = "def score(\n    alpha: float,\n    beta: float,\n) -> float:\n    body_only = alpha + beta\n    return body_only\n";
+        let p_py = parse_source(Path::new("ml/score.py"), py_src);
+        let py_sym = p_py.symbols.iter().find(|s| s.name == "score").unwrap();
+        assert!(py_sym.signature.contains("beta: float"), "{}", py_sym.signature);
+        assert!(py_sym.signature.contains("-> float"), "{}", py_sym.signature);
+        assert!(!py_sym.signature.contains("body_only"), "{}", py_sym.signature);
     }
 }

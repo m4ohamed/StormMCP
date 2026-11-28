@@ -63,13 +63,13 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_workspace_map",
                 "annotations": ro_local,
-                "description": "Compact overview of indexed files, detected languages (Rust, Dart, TS/TSX, JS, Python, C/C++, C#/Unity), symbol counts, read errors, and syntax health across the workspace.",
+                "description": "Compact overview of indexed files (respecting .gitignore), detected languages (Rust, Dart, TS/TSX, JS, Python, C/C++, C#/Unity), symbol counts, read errors, and syntax health across the workspace.",
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
                 "name": "storm_pack_context",
                 "annotations": ro_local,
-                "description": "Token-Budgeted Context Packer: runs Personalized PageRank seeded at a target file with adaptive relevance cutoff and solves a value-density Knapsack strictly within `budgetTokens`.",
+                "description": "Token-Budgeted Context Packer: runs Personalized PageRank (or 1-hop fair-share packing when `seedFiles`/`hopCap` is given) strictly within `budgetTokens`, with optional `excludeTests` filtering.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -77,7 +77,8 @@ pub fn tool_definitions() -> Value {
                         "budgetTokens": { "type": "integer", "description": "Maximum estimated token budget (default: 4000)" },
                         "seedFiles": { "type": "array", "items": { "type": "string" }, "description": "Optional extra seed files appended after targetFile" },
                         "hopCap": { "type": "integer", "description": "Max direct 1-hop import-edge neighbours to pack as signatures (default: 3 when seedFiles is provided; set 0 for seeds only; single-seed calls without hopCap use PageRank)" },
-                        "seedFull": { "type": "string", "description": "With hopCap: 'first' (default, only first seed full, rest signatures) or 'all'" }
+                        "seedFull": { "type": "string", "description": "With hopCap: 'first' (default, only first seed full, rest signatures) or 'all'" },
+                        "excludeTests": { "type": "boolean", "description": "Exclude test files from packed neighbour slices (explicit targetFile/seedFiles are always kept; default: false)" }
                     },
                     "required": ["targetFile"]
                 }
@@ -85,7 +86,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_ast_symbols",
                 "annotations": ro_local,
-                "description": "Extracts native Tree-Sitter AST symbols, signatures, line ranges, byte spans, imports, and syntax errors for a file.",
+                "description": "Extracts native Tree-Sitter AST symbols, multiline structural signatures, line ranges, byte spans, imports, and syntax errors for a file.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -102,7 +103,28 @@ pub fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Symbol name or substring to match" },
-                        "kind": { "type": "string", "description": "Optional kind filter (fn, struct, enum, trait, impl, class, mixin, extension, interface, method, def)" }
+                        "kind": { "type": "string", "description": "Optional kind filter (fn, struct, enum, trait, impl, class, mixin, extension, interface, method, def, property, record)" }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "storm_search_code",
+                "annotations": ro_local,
+                "description": "Token-Budgeted Linear-Time Code Search: searches .gitignore-filtered workspace files using literal text or ReDoS-safe Rust regex (zero shell execution), with extension/include/exclude/excludeTests filters and strict `budgetTokens` + `maxResults` caps.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Literal text or regular expression pattern to search for" },
+                        "isRegex": { "type": "boolean", "description": "Treat `query` as a Rust regex (default: false = literal text)" },
+                        "caseSensitive": { "type": "boolean", "description": "Case-sensitive matching (default: false)" },
+                        "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extensions to include (e.g. ['rs', 'cs'])" },
+                        "include": { "type": "array", "items": { "type": "string" }, "description": "Optional path substrings/prefixes that must match" },
+                        "exclude": { "type": "array", "items": { "type": "string" }, "description": "Optional path substrings/prefixes to exclude" },
+                        "excludeTests": { "type": "boolean", "description": "Exclude test files from search results (default: false)" },
+                        "maxResults": { "type": "integer", "description": "Maximum matching lines to return (default: 40, max: 200)" },
+                        "budgetTokens": { "type": "integer", "description": "Maximum estimated token budget for returned matches (default: 3000, max: 16000)" },
+                        "contextLines": { "type": "integer", "description": "Optional surrounding context lines before/after each match (0..3, default: 0)" }
                     },
                     "required": ["query"]
                 }
@@ -166,7 +188,8 @@ pub fn tool_definitions() -> Value {
                     "properties": {
                         "budgetTokens": { "type": "integer", "description": "Maximum token budget (default: 6000)" },
                         "hopCap": { "type": "integer", "description": "Max direct 1-hop dependency neighbours to pack as signatures (default: 3; set 0 for modified files only)" },
-                        "seedFull": { "type": "string", "description": "Seed rendering mode: 'first' (default, first modified file full, rest signatures) or 'all'" }
+                        "seedFull": { "type": "string", "description": "Seed rendering mode: 'first' (default, first modified file full, rest signatures) or 'all'" },
+                        "excludeTests": { "type": "boolean", "description": "Exclude test files from packed neighbour slices (modified files are always kept; default: false)" }
                     }
                 }
             },
