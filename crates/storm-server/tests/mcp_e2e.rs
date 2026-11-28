@@ -25,8 +25,7 @@ fn run_mcp_session(workspace: &Path, requests: &[Value]) -> Vec<Value> {
         .spawn()
         .expect("spawn storm-mcp binary");
 
-    {
-        let stdin = child.stdin.as_mut().expect("open stdin");
+    if let Some(mut stdin) = child.stdin.take() {
         for req in requests {
             let line = serde_json::to_string(req).expect("serialize JSON-RPC request");
             writeln!(stdin, "{}", line).expect("write JSON-RPC line");
@@ -111,12 +110,12 @@ fn e2e_initialize_tools_resources_prompts_and_error_handling() {
     );
 
     assert_eq!(responses.len(), 8);
-    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(responses[0]["result"]["protocolVersion"].as_str(), Some("2025-03-26"));
     assert_eq!(
-        responses[0]["result"]["serverInfo"]["version"],
-        env!("CARGO_PKG_VERSION")
+        responses[0]["result"]["serverInfo"]["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
     );
-    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["id"].as_i64(), Some(2));
     assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 15);
     assert!(!responses[3]["result"]["resources"].as_array().unwrap().is_empty());
     assert!(responses[4]["result"]["contents"][0]["text"]
@@ -128,7 +127,7 @@ fn e2e_initialize_tools_resources_prompts_and_error_handling() {
         .as_str()
         .unwrap()
         .contains("src/lib.rs"));
-    assert_eq!(responses[7]["error"]["code"], -32601);
+    assert_eq!(responses[7]["error"]["code"].as_i64(), Some(-32601));
 
     let _ = fs::remove_dir_all(&ws);
 }
@@ -166,15 +165,15 @@ fn e2e_edit_tx_rolls_back_syntax_error_and_commits_valid_edit() {
         ],
     );
 
-    assert_eq!(responses[0]["result"]["isError"], true);
+    assert_eq!(responses[0]["result"]["isError"].as_bool(), Some(true));
     let rollback_payload = parse_tool_payload(&responses[0]);
-    assert_eq!(rollback_payload["committed"], false);
-    assert_eq!(rollback_payload["rolled_back"], true);
+    assert_eq!(rollback_payload["committed"].as_bool(), Some(false));
+    assert_eq!(rollback_payload["rolled_back"].as_bool(), Some(true));
 
     assert!(responses[1]["result"].get("isError").is_none());
     let commit_payload = parse_tool_payload(&responses[1]);
-    assert_eq!(commit_payload["committed"], true);
-    assert_eq!(commit_payload["rolled_back"], false);
+    assert_eq!(commit_payload["committed"].as_bool(), Some(true));
+    assert_eq!(commit_payload["rolled_back"].as_bool(), Some(false));
 
     let on_disk = fs::read_to_string(&target).unwrap();
     assert_eq!(on_disk, "pub fn double(x: i32) -> i32 {\n    x * 4\n}\n");
@@ -215,13 +214,13 @@ fn e2e_edit_symbol_replaces_exact_span_and_rolls_back_on_error() {
         ],
     );
 
-    assert_eq!(responses[0]["result"]["isError"], true);
+    assert_eq!(responses[0]["result"]["isError"].as_bool(), Some(true));
     let rb = parse_tool_payload(&responses[0]);
-    assert_eq!(rb["rolled_back"], true);
+    assert_eq!(rb["rolled_back"].as_bool(), Some(true));
 
     assert!(responses[1]["result"].get("isError").is_none());
     let ok = parse_tool_payload(&responses[1]);
-    assert_eq!(ok["committed"], true);
+    assert_eq!(ok["committed"].as_bool(), Some(true));
 
     let on_disk = fs::read_to_string(&target).unwrap();
     assert!(on_disk.contains("pub fn keep_me() -> i32 { 1 }"));
@@ -255,11 +254,11 @@ fn e2e_edit_batch_all_or_nothing_rollback_protects_all_files() {
         )],
     );
 
-    assert_eq!(rb_res[0]["result"]["isError"], true);
+    assert_eq!(rb_res[0]["result"]["isError"].as_bool(), Some(true));
     let rb_payload = parse_tool_payload(&rb_res[0]);
-    assert_eq!(rb_payload["committed"], false);
-    assert_eq!(rb_payload["rolled_back"], true);
-    assert_eq!(rb_payload["files_modified"], 0);
+    assert_eq!(rb_payload["committed"].as_bool(), Some(false));
+    assert_eq!(rb_payload["rolled_back"].as_bool(), Some(true));
+    assert_eq!(rb_payload["files_modified"].as_u64(), Some(0));
     assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
     assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
 
@@ -280,8 +279,8 @@ fn e2e_edit_batch_all_or_nothing_rollback_protects_all_files() {
 
     assert!(ok_res[0]["result"].get("isError").is_none());
     let ok_payload = parse_tool_payload(&ok_res[0]);
-    assert_eq!(ok_payload["committed"], true);
-    assert_eq!(ok_payload["files_modified"], 2);
+    assert_eq!(ok_payload["committed"].as_bool(), Some(true));
+    assert_eq!(ok_payload["files_modified"].as_u64(), Some(2));
     assert_eq!(fs::read_to_string(&f1).unwrap(), "pub fn a() -> i32 { 100 }\n");
     assert_eq!(fs::read_to_string(&f2).unwrap(), "pub fn b() -> i32 { 200 }\n");
 
@@ -313,8 +312,8 @@ fn e2e_blocks_path_traversal_outside_workspace() {
         ],
     );
 
-    assert_eq!(responses[0]["result"]["isError"], true);
-    assert_eq!(responses[1]["result"]["isError"], true);
+    assert_eq!(responses[0]["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(responses[1]["result"]["isError"].as_bool(), Some(true));
 
     let _ = fs::remove_dir_all(&ws);
 }
@@ -363,20 +362,20 @@ fn e2e_pack_context_respects_budget_and_multilang_symbols_work() {
     );
 
     let map_payload = parse_tool_payload(&responses[0]);
-    assert_eq!(map_payload["indexedFiles"], 4);
-    assert_eq!(map_payload["syntaxErrorCount"], 0);
+    assert_eq!(map_payload["indexedFiles"].as_u64(), Some(4));
+    assert_eq!(map_payload["syntaxErrorCount"].as_u64(), Some(0));
 
     let pack_payload = parse_tool_payload(&responses[1]);
     assert!(pack_payload["used_tokens"].as_u64().unwrap() <= 512);
     assert!(pack_payload["files_included"].as_u64().unwrap() >= 1);
 
     let dart_find = parse_tool_payload(&responses[2]);
-    assert_eq!(dart_find["count"], 1);
-    assert_eq!(dart_find["matches"][0]["name"], "buildUi");
+    assert_eq!(dart_find["count"].as_u64(), Some(1));
+    assert_eq!(dart_find["matches"][0]["name"].as_str(), Some("buildUi"));
 
     let cpp_find = parse_tool_payload(&responses[3]);
-    assert_eq!(cpp_find["count"], 1);
-    assert_eq!(cpp_find["matches"][0]["name"], "add");
+    assert_eq!(cpp_find["count"].as_u64(), Some(1));
+    assert_eq!(cpp_find["matches"][0]["name"].as_str(), Some("add"));
 
     let _ = fs::remove_dir_all(&ws);
 }
