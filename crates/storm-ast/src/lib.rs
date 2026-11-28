@@ -88,12 +88,17 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
     };
 
     let mut parser = Parser::new();
-    if parser.set_language(&ts_lang).is_err() {
+    if let Err(err) = parser.set_language(&ts_lang) {
         return ParsedFile {
             language: lang,
             symbols: Vec::new(),
             imports: Vec::new(),
-            syntax_errors: Vec::new(),
+            syntax_errors: vec![SyntaxIssue {
+                kind: "LANGUAGE_ABI_ERROR".to_string(),
+                line: 1,
+                column: 1,
+                snippet: err.to_string(),
+            }],
         };
     }
 
@@ -206,10 +211,7 @@ fn walk_node(
     let is_import = matches!(
         (lang, kind),
         (SupportedLang::Rust, "use_declaration" | "mod_item")
-            | (
-                SupportedLang::Dart,
-                "import_or_export" | "library_import" | "part_directive" | "import_specification"
-            )
+            | (SupportedLang::Dart, "import_or_export" | "part_directive")
             | (
                 SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
                 "import_statement"
@@ -239,7 +241,7 @@ fn walk_node(
         (SupportedLang::Dart, "mixin_declaration") => Some("mixin"),
         (SupportedLang::Dart, "enum_declaration") => Some("enum"),
         (SupportedLang::Dart, "extension_declaration") => Some("extension"),
-        (SupportedLang::Dart, "function_signature" | "method_signature") => Some("fn"),
+        (SupportedLang::Dart, "function_signature") => Some("fn"),
         (
             SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
             "function_declaration",
@@ -318,14 +320,23 @@ fn extract_symbol_name(node: Node, bytes: &[u8]) -> Option<String> {
             return Some(t.trim().to_string());
         }
     }
+    if let Some(decl) = node.child_by_field_name("declarator") {
+        if let Ok(t) = decl.utf8_text(bytes) {
+            let cleaned = t
+                .split('(')
+                .next()
+                .unwrap_or(t)
+                .trim()
+                .trim_start_matches(['*', '&'])
+                .trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
     if let Some(type_node) = node.child_by_field_name("type") {
         if let Ok(t) = type_node.utf8_text(bytes) {
             return Some(t.trim().to_string());
-        }
-    }
-    if let Some(decl) = node.child_by_field_name("declarator") {
-        if let Ok(t) = decl.utf8_text(bytes) {
-            return Some(t.split('(').next().unwrap_or(t).trim().to_string());
         }
     }
     find_first_identifier(node, bytes, 2)
@@ -339,7 +350,10 @@ mod tests {
     fn parses_rust_symbols_and_locates_byte_span() {
         let ok_src = "use std::io;\npub struct Engine {}\npub fn run_engine() -> bool { true }\n";
         let sym = find_unique_symbol(Path::new("src/engine.rs"), ok_src, "run_engine").unwrap();
-        assert_eq!(&ok_src[sym.start_byte..sym.end_byte], "pub fn run_engine() -> bool { true }");
+        assert_eq!(
+            &ok_src[sym.start_byte..sym.end_byte],
+            "pub fn run_engine() -> bool { true }"
+        );
 
         let bad_src = "pub fn broken( { let x = ; }";
         let bad = parse_source(Path::new("src/bad.rs"), bad_src);
@@ -352,12 +366,30 @@ mod tests {
         let p_dart = parse_source(Path::new("lib/home_screen.dart"), dart);
         assert_eq!(p_dart.language, SupportedLang::Dart);
         assert!(p_dart.syntax_errors.is_empty());
-        assert!(!p_dart.symbols.is_empty(), "expected Dart AST symbols");
+        assert_eq!(p_dart.imports.len(), 1);
+        assert!(p_dart.imports[0].contains("package:flutter/material.dart"));
+        assert!(p_dart.symbols.iter().any(|s| s.name == "HomeScreen" && s.kind == "class"));
+        assert_eq!(
+            p_dart.symbols.iter().filter(|s| s.name == "buildUi").count(),
+            1
+        );
 
         let js = "import { helper } from './helper.js';\nexport class Service { run() { return 1; } }\n";
         let p_js = parse_source(Path::new("src/service.js"), js);
         assert_eq!(p_js.language, SupportedLang::JavaScript);
         assert!(p_js.syntax_errors.is_empty());
         assert!(p_js.symbols.iter().any(|s| s.name == "Service"));
+    }
+
+    #[test]
+    fn parses_cpp_struct_and_function_names_without_return_type_collision() {
+        let cpp = "#include <vector>\nstruct Vec2 { float x; float y; };\nint add(int a, int b) { return a + b; }\n";
+        let p_cpp = parse_source(Path::new("src/math.cpp"), cpp);
+        assert_eq!(p_cpp.language, SupportedLang::Cpp);
+        assert!(p_cpp.syntax_errors.is_empty());
+        assert_eq!(p_cpp.imports.len(), 1);
+        assert!(p_cpp.symbols.iter().any(|s| s.name == "Vec2" && s.kind == "class"));
+        assert!(p_cpp.symbols.iter().any(|s| s.name == "add" && s.kind == "fn"));
+        assert!(!p_cpp.symbols.iter().any(|s| s.name == "int"));
     }
 }
