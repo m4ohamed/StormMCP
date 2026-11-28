@@ -248,6 +248,7 @@ fn extract_import_segments(import_stmt: &str) -> Vec<String> {
                     | "package"
                     | "dart"
                     | "export"
+                    | "require"
             )
         })
         .collect()
@@ -302,5 +303,29 @@ mod tests {
     fn resolves_workspace_crate_lib_module_names() {
         let name = infer_container_module_name(Path::new("crates/storm-ast/src/lib.rs"));
         assert_eq!(name.as_deref(), Some("storm_ast"));
+    }
+
+    #[test]
+    fn builds_dependency_edges_for_commonjs_require_modules() {
+        let tmp = std::env::temp_dir().join("storm_ws_cjs_graph_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("lib/router")).unwrap();
+        fs::write(
+            tmp.join("lib/express.js"),
+            "const app = require('./application');\nconst router = require('./router');\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("lib/application.js"), "function init() {}\n").unwrap();
+        fs::write(tmp.join("lib/router/index.js"), "function route() {}\n").unwrap();
+
+        let idx = WorkspaceIndex::new(tmp.clone());
+        let graph = idx.build_dependency_graph();
+        assert!(
+            graph.edge_count() >= 2,
+            "expected CommonJS require() edges, got {}",
+            graph.edge_count()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

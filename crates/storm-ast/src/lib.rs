@@ -221,7 +221,7 @@ fn walk_node(
                 "import_statement" | "import_from_statement"
             )
             | (SupportedLang::Cpp, "preproc_include")
-    );
+    ) || is_js_dynamic_or_cjs_import(node, bytes, lang);
     if is_import {
         if let Ok(text) = node.utf8_text(bytes) {
             let trimmed = text.trim();
@@ -290,6 +290,35 @@ fn walk_node(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         walk_node(child, bytes, lang, symbols, imports, errors);
+    }
+}
+
+fn is_js_dynamic_or_cjs_import(node: Node, bytes: &[u8], lang: SupportedLang) -> bool {
+    if !matches!(
+        lang,
+        SupportedLang::JavaScript | SupportedLang::TypeScript | SupportedLang::Tsx
+    ) {
+        return false;
+    }
+    match node.kind() {
+        "export_statement" => node.child_by_field_name("source").is_some(),
+        "call_expression" => {
+            let Some(func) = node.child_by_field_name("function") else {
+                return false;
+            };
+            let func_text = func.utf8_text(bytes).unwrap_or("").trim();
+            if !matches!(func_text, "require" | "import") {
+                return false;
+            }
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return false;
+            };
+            matches!(
+                args.named_child(0).map(|n| n.kind()),
+                Some("string" | "template_string")
+            )
+        }
+        _ => false,
     }
 }
 
@@ -391,5 +420,26 @@ mod tests {
         assert!(p_cpp.symbols.iter().any(|s| s.name == "Vec2" && s.kind == "class"));
         assert!(p_cpp.symbols.iter().any(|s| s.name == "add" && s.kind == "fn"));
         assert!(!p_cpp.symbols.iter().any(|s| s.name == "int"));
+    }
+
+    #[test]
+    fn parses_commonjs_require_dynamic_import_and_reexport_in_js() {
+        let js = r#"
+const router = require('./router');
+const utils = require('../utils.js');
+const ignored = require(dynamicPath);
+const other = customCall('./not-an-import');
+export { handle } from './handler';
+async function load() { return import('./lazy.mjs'); }
+"#;
+        let parsed = parse_source(Path::new("lib/app.js"), js);
+        assert_eq!(parsed.language, SupportedLang::JavaScript);
+        assert!(parsed.syntax_errors.is_empty());
+        assert!(parsed.imports.iter().any(|i| i.contains("require('./router')")));
+        assert!(parsed.imports.iter().any(|i| i.contains("require('../utils.js')")));
+        assert!(parsed.imports.iter().any(|i| i.contains("export { handle } from './handler'")));
+        assert!(parsed.imports.iter().any(|i| i.contains("import('./lazy.mjs')")));
+        assert!(!parsed.imports.iter().any(|i| i.contains("dynamicPath")));
+        assert!(!parsed.imports.iter().any(|i| i.contains("customCall")));
     }
 }
