@@ -1,4 +1,6 @@
-# StormMCP (`v0.3.1`)
+# StormMCP (`v0.3.2`)
+
+[![CI & Release](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 
 **StormMCP** is a clean-slate Rust MCP (`2025-03-26`) server that gives AI coding agents (Claude Code, Gemini CLI, Cursor, Windsurf, Codex) native **Tree-Sitter AST** parsing across 6 languages, **Spectral Graph & Budget-Bounded Context Packing**, and **All-or-Nothing Atomic Transactional Editing**.
 
@@ -34,12 +36,37 @@ Measured on the `StormMCP` workspace itself (**10 indexed source files, 3,886 LO
 - **StormMCP `storm_pack_context`:** `7,991` tokens across 6 files (full `main.rs` + compact AST signatures of 5 neighbors) vs `26,910` tokens for reading all crate sources (**70.3% token reduction**, **50.0% core-crate recall** within the 8k budget).
 - *Note:* The dependency graph is built from import/module-path heuristics (including Cargo workspace crate resolution), not full compiler type resolution.
 
+### Scaling benchmark and grep baseline
+
+[`scripts/bench_eval.py`](scripts/bench_eval.py) complements the script above: it times each tool on generated Rust
+projects of 10, 100 and 1000 files, so you can see how latency grows with project size. Round-trip times over stdio,
+medians of 10 runs, single run on a 1-core Linux container:
+
+```bash
+python3 scripts/bench_eval.py            # add --repo PATH to time a real checkout
+```
+
+| Tool | 10 files | 100 files | 1000 files |
+| --- | --- | --- | --- |
+| `storm_workspace_map` | 0.02 ms | 0.09 ms | 0.92 ms |
+| `storm_pack_context` | 0.06 ms | 0.46 ms | 5.3 ms |
+| `storm_spectral_audit` | 0.06 ms | 0.43 ms | 4.9 ms |
+| `storm_katz_risk` | 0.04 ms | 0.24 ms | 2.7 ms |
+| `storm_semantic_clones` | 0.10 ms | 1.1 ms | 29 ms |
+| `storm_edit_tx` (commit) | 0.20 ms | 0.31 ms | 1.3 ms |
+| `storm_edit_tx` (rollback) | 0.05 ms | 0.05 ms | 0.10 ms |
+
+Latency grows with project size, so "sub-millisecond" only holds for small projects.
+
+The same script compares `storm_pack_context` with a grep-style baseline on synthetic projects where the related files
+are known. Both find every related file (recall 1.00); `storm_pack_context` previously filled its remaining budget with low-relevance files; `v0.3.2` adds an adaptive `min_relevance` cutoff (`max(0.15 * max_neighbor_score, 1e-4)`) to drop disconnected and distant noise files. A comparison on real codebases is still open work.
+
 ## Architecture (4 Workspace Crates)
 
 - `crates/storm-ast` — Native **Tree-Sitter** (`0.26`) AST parser supporting **Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, and C/C++** with exact `start_byte`/`end_byte` spans and unique symbol lookup.
 - `crates/storm-spectral` — Zero-dependency graph & matrix engine (`pack_context`, `pack_context_multi_seed`, `personalized_pagerank_multi`, `hits`, `fiedler_spectral_partition`, `katz_centrality`, `detect_jl_semantic_clones`, `shannon_coupling_entropy`).
 - `crates/storm-editor` — All-or-Nothing transactional editor (`storm_edit_tx`, `storm_edit_batch`, `storm_edit_symbol`) with Tree-Sitter error diffing and atomic disk commits.
-- `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **15 tools**, canonicalized symlink-safe path confinement, incremental `mtime` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs`).
+- `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **15 tools**, canonicalized symlink-safe path confinement, incremental `mtime` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` for protocol and resources/prompts, `crates/storm-server/tests/mcp_integration.rs` for edit, rollback, batch and path-escape cases).
 
 ## 15 MCP Tools
 
@@ -72,6 +99,8 @@ cargo build --release --bin storm-mcp
 }
 ```
 
-## License
+## Project Docs
 
-[MIT](LICENSE)
+- [Changelog](CHANGELOG.md)
+- [Security Policy](SECURITY.md)
+- [License (MIT)](LICENSE)

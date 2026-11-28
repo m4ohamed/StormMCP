@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to **StormMCP** are documented in this file.
+
+## [0.3.2] - 2026-11-28
+- **Spectral Context Packing Precision (`storm-spectral`):** Added an adaptive `min_relevance` cutoff (`max(max_neighbor_score * 0.15, 1e-4)`) in `pack_context_multi_seed` so disconnected and distant low-relevance noise files are excluded instead of filling the remaining token budget.
+- **Expanded E2E Test Suite (`storm-server`):** Added 24 end-to-end JSON-RPC `stdio` integration tests in `crates/storm-server/tests/mcp_integration.rs` verifying mtime preservation on rollback, zero leftover temp files, symlink/absolute-path escape rejection, malformed JSON recovery, incremental late-file indexing, and workspace switching (40 total workspace tests).
+- **Scaling Benchmark & Grep Baseline (`scripts/bench_eval.py`):** Added 10 / 100 / 1,000-file synthetic scaling latency benchmarks and a direct grep-baseline retrieval comparison.
+- **Repository Hygiene:** Added `CHANGELOG.md`, `SECURITY.md`, CI/License/MSRV badges in `README.md`, and `rust-version = "1.80"` MSRV in `Cargo.toml`.
+
+## [0.3.1] - 2026-11-28
+- Added 6 end-to-end JSON-RPC `stdio` integration tests in `crates/storm-server/tests/mcp_e2e.rs`.
+- Added reproducible benchmark & eval script (`scripts/bench_and_eval.py`) and MIT `LICENSE`.
+- Synced `README.md` to 15 tools, documented the Two-Tier Safety Model, and wired `env!("CARGO_PKG_VERSION")` into `storm-server`.
+
+## [0.3.0] - 2026-11-28
+- Upgraded `tree-sitter` to `0.26` for ABI 15 compatibility with `tree-sitter-dart 0.2`.
+- Added `storm_edit_symbol` (AST byte-span replacement) and `storm_git_context_pack` (multi-seed git-diff context packing), reaching 15 MCP tools.
+- Fixed C++ function naming (`declarator` before `type`) and deduplicated Dart methods/imports in `storm-ast`; added `scripts/pre_push_verify.py`.
+
+## [0.2.0] - 2026-11-28
+- Added native Dart & JavaScript Tree-Sitter grammars, All-or-Nothing `storm_edit_batch`, incremental `mtime` auto-sync, and Cargo crate-name graph resolution.

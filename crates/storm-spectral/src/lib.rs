@@ -379,9 +379,16 @@ impl CodeGraph {
             }
         }
 
+        let max_neighbor_score = ranked
+            .iter()
+            .filter(|(f, _)| !included.contains(f))
+            .map(|(_, s)| *s)
+            .fold(0.0_f64, f64::max);
+        let min_relevance = (max_neighbor_score * 0.15).max(1e-4);
+
         let mut candidates: Vec<(&ContextItemInput, f64, usize, f64)> = Vec::new();
         for (file, score) in &ranked {
-            if included.contains(file) {
+            if included.contains(file) || *score < min_relevance {
                 continue;
             }
             if let Some(item) = items.get(file) {
@@ -976,5 +983,35 @@ mod tests {
         assert!(part.algebraic_connectivity_lambda2 > 0.0);
         assert_eq!(part.cluster_a.len(), 3);
         assert_eq!(part.cluster_b.len(), 3);
+    }
+
+    #[test]
+    fn pack_context_excludes_disconnected_noise_files() {
+        let mut adj = HashMap::new();
+        adj.insert("src/main.rs".into(), vec!["src/auth.rs".into()]);
+        adj.insert("src/auth.rs".into(), vec![]);
+        adj.insert("src/unrelated_noise.rs".into(), vec![]);
+
+        let g = CodeGraph::from_adjacency(&adj);
+        let mut items = HashMap::new();
+        for (f, body) in [
+            ("src/main.rs", "fn main() {}"),
+            ("src/auth.rs", "pub fn login() {}"),
+            ("src/unrelated_noise.rs", "pub fn noise() {}"),
+        ] {
+            items.insert(
+                f.to_string(),
+                ContextItemInput {
+                    file: f.to_string(),
+                    full_content: body.to_string(),
+                    compact_signatures: body.to_string(),
+                },
+            );
+        }
+        let pack = g.pack_context("src/main.rs", &items, 4000);
+        let packed: Vec<&str> = pack.slices.iter().map(|s| s.file.as_str()).collect();
+        assert!(packed.contains(&"src/main.rs"));
+        assert!(packed.contains(&"src/auth.rs"));
+        assert!(!packed.contains(&"src/unrelated_noise.rs"));
     }
 }
