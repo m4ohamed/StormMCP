@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Compact sparse directed code dependency graph for spectral & algebraic intelligence.
 #[derive(Debug, Clone)]
 pub struct CodeGraph {
     pub nodes: Vec<String>,
@@ -233,8 +232,98 @@ impl CodeGraph {
         items: &HashMap<String, ContextItemInput>,
         budget_tokens: usize,
     ) -> ContextPackReport {
-        let seed_idx = self.nodes.iter().position(|n| n == seed_file);
-        let ppr = self.personalized_pagerank(seed_idx, 0.85, 80, 1e-8);
+        self.pack_context_multi_seed(&[seed_file.to_string()], items, budget_tokens)
+    }
+
+    pub fn personalized_pagerank_multi(
+        &self,
+        seed_indices: &[usize],
+        damping: f64,
+        max_iters: usize,
+        tol: f64,
+    ) -> Vec<f64> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let valid_seeds: Vec<usize> = seed_indices.iter().copied().filter(|&i| i < n).collect();
+        if valid_seeds.is_empty() {
+            return self.pagerank(damping, max_iters, tol);
+        }
+
+        let mut teleport = vec![0.0; n];
+        let w = 1.0 / (valid_seeds.len() as f64);
+        for s in valid_seeds {
+            teleport[s] += w;
+        }
+
+        let mut r = teleport.clone();
+        let mut next = vec![0.0; n];
+        let walk_adj: Vec<Vec<usize>> = (0..n)
+            .map(|u| {
+                let mut set: HashSet<usize> = HashSet::new();
+                for &v in &self.out_edges[u] {
+                    set.insert(v);
+                }
+                for &v in &self.in_edges[u] {
+                    set.insert(v);
+                }
+                set.into_iter().collect()
+            })
+            .collect();
+
+        for _ in 0..max_iters {
+            let mut dangling_sum = 0.0;
+            for (u, nbrs) in walk_adj.iter().enumerate() {
+                if nbrs.is_empty() {
+                    dangling_sum += r[u];
+                }
+            }
+            for i in 0..n {
+                next[i] = (1.0 - damping) * teleport[i] + damping * dangling_sum * teleport[i];
+            }
+            for (u, nbrs) in walk_adj.iter().enumerate() {
+                if !nbrs.is_empty() {
+                    let share = damping * r[u] / (nbrs.len() as f64);
+                    for &v in nbrs {
+                        next[v] += share;
+                    }
+                }
+            }
+            let l1_diff: f64 = next
+                .iter()
+                .zip(r.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum();
+            r.copy_from_slice(&next);
+            if l1_diff < tol {
+                break;
+            }
+        }
+        let total: f64 = r.iter().sum();
+        if total > 0.0 {
+            for val in r.iter_mut() {
+                *val /= total;
+            }
+        }
+        r
+    }
+
+    pub fn pack_context_multi_seed(
+        &self,
+        seed_files: &[String],
+        items: &HashMap<String, ContextItemInput>,
+        budget_tokens: usize,
+    ) -> ContextPackReport {
+        let seed_set: HashSet<&str> = seed_files.iter().map(|s| s.as_str()).collect();
+        let seed_indices: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| seed_set.contains(n.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        let ppr = self.personalized_pagerank_multi(&seed_indices, 0.85, 80, 1e-8);
 
         let mut ranked: Vec<(String, f64)> = self
             .nodes
@@ -242,52 +331,57 @@ impl CodeGraph {
             .enumerate()
             .map(|(i, f)| (f.clone(), ppr[i]))
             .collect();
-
-        if seed_idx.is_none() && items.contains_key(seed_file) {
-            ranked.push((seed_file.to_string(), 1.0));
-        }
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut slices = Vec::new();
         let mut used_tokens = 0usize;
+        let mut included: HashSet<String> = HashSet::new();
 
-        if let Some(seed_item) = items.get(seed_file) {
-            let full_toks = estimate_tokens(&seed_item.full_content);
-            if full_toks <= budget_tokens {
-                used_tokens += full_toks;
-                slices.push(PackedContextSlice {
-                    file: seed_file.to_string(),
-                    mode: "full".to_string(),
-                    relevance_score: 1.0,
-                    estimated_tokens: full_toks,
-                    content: seed_item.full_content.clone(),
-                });
-            } else {
-                let raw = if seed_item.compact_signatures.trim().is_empty() {
-                    &seed_item.full_content
+        for sf in seed_files {
+            if used_tokens >= budget_tokens {
+                break;
+            }
+            if let Some(item) = items.get(sf) {
+                let rem = budget_tokens - used_tokens;
+                let full_toks = estimate_tokens(&item.full_content);
+                if full_toks <= rem {
+                    used_tokens += full_toks;
+                    included.insert(sf.clone());
+                    slices.push(PackedContextSlice {
+                        file: sf.clone(),
+                        mode: "full".to_string(),
+                        relevance_score: 1.0,
+                        estimated_tokens: full_toks,
+                        content: item.full_content.clone(),
+                    });
                 } else {
-                    &seed_item.compact_signatures
-                };
-                let trimmed = truncate_to_token_budget(raw, budget_tokens);
-                let sig_toks = estimate_tokens(&trimmed);
-                used_tokens += sig_toks;
-                slices.push(PackedContextSlice {
-                    file: seed_file.to_string(),
-                    mode: if sig_toks < estimate_tokens(raw) {
-                        "signatures_truncated".to_string()
+                    let raw = if item.compact_signatures.trim().is_empty() {
+                        &item.full_content
                     } else {
-                        "signatures".to_string()
-                    },
-                    relevance_score: 1.0,
-                    estimated_tokens: sig_toks,
-                    content: trimmed,
-                });
+                        &item.compact_signatures
+                    };
+                    let trimmed = truncate_to_token_budget(raw, rem);
+                    let toks = estimate_tokens(&trimmed);
+                    used_tokens += toks;
+                    included.insert(sf.clone());
+                    slices.push(PackedContextSlice {
+                        file: sf.clone(),
+                        mode: if toks < estimate_tokens(raw) {
+                            "signatures_truncated".to_string()
+                        } else {
+                            "signatures".to_string()
+                        },
+                        relevance_score: 1.0,
+                        estimated_tokens: toks,
+                        content: trimmed,
+                    });
+                }
             }
         }
 
         let mut candidates: Vec<(&ContextItemInput, f64, usize, f64)> = Vec::new();
         for (file, score) in &ranked {
-            if file == seed_file {
+            if included.contains(file) {
                 continue;
             }
             if let Some(item) = items.get(file) {
@@ -328,7 +422,7 @@ impl CodeGraph {
         }
 
         ContextPackReport {
-            seed_file: seed_file.to_string(),
+            seed_file: seed_files.join(", "),
             budget_tokens,
             used_tokens,
             files_included: slices.len(),

@@ -82,7 +82,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_ast_symbols",
                 "annotations": ro_local,
-                "description": "Extracts native Tree-Sitter AST symbols, signatures, line ranges, imports, and syntax errors for a file.",
+                "description": "Extracts native Tree-Sitter AST symbols, signatures, line ranges, byte spans, imports, and syntax errors for a file.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -131,6 +131,32 @@ pub fn tool_definitions() -> Value {
                         "verifySyntax": { "type": "boolean", "description": "Enforce Tree-Sitter AST rollback guard (default: true)" }
                     },
                     "required": ["filePath", "oldText", "newText"]
+                }
+            },
+            {
+                "name": "storm_edit_symbol",
+                "annotations": write_tx,
+                "description": "Surgical AST Symbol Editor: replaces a unique function, struct, class, or impl block by symbol name using exact Tree-Sitter byte spans — no fragile oldText copy-paste — with atomic fsync+rename and automatic syntax rollback.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": { "type": "string" },
+                        "symbolName": { "type": "string", "description": "Exact symbol name to replace" },
+                        "newSource": { "type": "string", "description": "Complete replacement source for that symbol" },
+                        "verifySyntax": { "type": "boolean", "description": "Enforce Tree-Sitter AST rollback guard (default: true)" }
+                    },
+                    "required": ["filePath", "symbolName", "newSource"]
+                }
+            },
+            {
+                "name": "storm_git_context_pack",
+                "annotations": ro_local,
+                "description": "Git-Aware Multi-Seed Context Packer: inspects `git status --porcelain` for modified source files, seeds Personalized PageRank across all changed files, and packs the optimal PR/debug context strictly within `budgetTokens`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "budgetTokens": { "type": "integer", "description": "Maximum token budget (default: 6000)" }
+                    }
                 }
             },
             {
@@ -240,7 +266,7 @@ pub fn prompt_definitions() -> Value {
         "prompts": [
             {
                 "name": "storm_safe_refactor",
-                "description": "Pack optimal context with Personalized PageRank, check Katz blast risk, apply atomic multi-file AST edits, and verify with compiler checks.",
+                "description": "Pack optimal context with Personalized PageRank, check Katz blast risk, apply atomic symbol/multi-file AST edits, and verify with compiler checks.",
                 "arguments": [
                     { "name": "targetFile", "description": "Target file to refactor", "required": true }
                 ]

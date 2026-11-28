@@ -14,7 +14,9 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 use storm_ast::parse_source;
-use storm_editor::{apply_transactional_batch, apply_transactional_replace, BatchEditItem};
+use storm_editor::{
+    apply_symbol_replace, apply_transactional_batch, apply_transactional_replace, BatchEditItem,
+};
 use storm_spectral::detect_jl_semantic_clones;
 use workspace::WorkspaceIndex;
 
@@ -203,6 +205,83 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
                 })
             }
         }
+        "storm_edit_symbol" => {
+            let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: filePath");
+            };
+            let Some(sym_name) = args.get("symbolName").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: symbolName");
+            };
+            let Some(new_src) = args.get("newSource").and_then(|v| v.as_str()) else {
+                return err_text("Missing required argument: newSource");
+            };
+            let verify = args
+                .get("verifySyntax")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let abs = match index.resolve_safe(rel) {
+                Ok(p) => p,
+                Err(e) => return err_text(e),
+            };
+            let res = apply_symbol_replace(&abs, sym_name, new_src, verify);
+            if res.committed {
+                index.sync_incremental();
+                ok_json(&res)
+            } else {
+                json!({
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                    }]
+                })
+            }
+        }
+        "storm_git_context_pack" => {
+            index.sync_incremental();
+            let budget = args
+                .get("budgetTokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(6000)
+                .clamp(256, 32_000) as usize;
+
+            let git_out = match run_command_with_timeout(
+                "git",
+                &["status", "--porcelain"],
+                &index.canonical_root,
+                Duration::from_secs(15),
+            ) {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+                Ok(o) => {
+                    return err_text(format!(
+                        "git status failed: {}",
+                        String::from_utf8_lossy(&o.stderr)
+                    ))
+                }
+                Err(e) => return err_text(format!("Failed to execute git: {}", e)),
+            };
+
+            let mut modified: Vec<String> = Vec::new();
+            for line in git_out.lines() {
+                if line.len() > 3 {
+                    let p = line[3..].trim().replace('\\', "/");
+                    if index.files.contains_key(&p) {
+                        modified.push(p);
+                    }
+                }
+            }
+            if modified.is_empty() {
+                return ok_json(&json!({
+                    "message": "No modified indexed source files in git working tree.",
+                    "modifiedFiles": []
+                }));
+            }
+            let graph = index.build_dependency_graph();
+            let items = index.context_items();
+            let report = graph.pack_context_multi_seed(&modified, &items, budget);
+            ok_json(&report)
+        }
         "storm_edit_batch" => {
             let Some(arr) = args.get("edits").and_then(|v| v.as_array()) else {
                 return err_text("Missing required argument: edits (array)");
@@ -366,10 +445,10 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    eprintln!("[StormMCP v0.2.0] Indexing workspace: {}", root.display());
+    eprintln!("[StormMCP v0.3.0] Indexing workspace: {}", root.display());
     let mut index = WorkspaceIndex::new(root);
     eprintln!(
-        "[StormMCP v0.2.0] Ready ({} files indexed via native Tree-Sitter)",
+        "[StormMCP v0.3.0] Ready ({} files indexed via native Tree-Sitter)",
         index.files.len()
     );
 
@@ -416,7 +495,7 @@ fn main() {
                     },
                     "serverInfo": {
                         "name": "storm-mcp",
-                        "version": "0.2.0"
+                        "version": "0.3.0"
                     }
                 })),
                 error: None,
@@ -518,8 +597,8 @@ fn main() {
                         .and_then(|v| v.as_str())
                         .unwrap_or("src/main.rs");
                     let prompt = format!(
-                        "Safely refactor '{}' using StormMCP: (1) call storm_pack_context(targetFile='{}', budgetTokens=4000), (2) check storm_katz_risk for blast radius, (3) apply multi-file edits atomically via storm_edit_batch, and (4) run storm_run_check to verify compilation.",
-                        target, target
+                        "Safely refactor '{}' using StormMCP v0.3.0: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch, and (4) run storm_run_check to verify compilation.",
+                        target
                     );
                     Some(JsonRpcResponse {
                         jsonrpc: "2.0",
