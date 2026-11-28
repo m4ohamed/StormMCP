@@ -195,7 +195,8 @@ fn handle_tool_call(
                 let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
                 graph.pack_context_hop1(&seeds, &items, budget, cap as usize, first_only)
             } else if seeds.len() > 1 {
-                graph.pack_context_multi_seed(&seeds, &items, budget)
+                let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
+                graph.pack_context_hop1(&seeds, &items, budget, 3, first_only)
             } else {
                 graph.pack_context(target, &items, budget)
             };
