@@ -206,7 +206,7 @@ fn walk_node(
         (SupportedLang::Rust, "enum_item") => Some("enum"),
         (SupportedLang::Rust, "trait_item") => Some("trait"),
         (SupportedLang::Rust, "impl_item") => Some("impl"),
-        (SupportedLang::Dart, "class_definition") => Some("class"),
+        (SupportedLang::Dart, "class_definition" | "class_declaration") => Some("class"),
         (SupportedLang::Dart, "mixin_declaration") => Some("mixin"),
         (SupportedLang::Dart, "enum_declaration") => Some("enum"),
         (SupportedLang::Dart, "extension_declaration") => Some("extension"),
@@ -278,7 +278,7 @@ fn extract_symbol_name(node: Node, bytes: &[u8]) -> Option<String> {
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        if child.kind() == "identifier" {
+        if matches!(child.kind(), "identifier" | "type_identifier") {
             if let Ok(t) = child.utf8_text(bytes) {
                 return Some(t.trim().to_string());
             }
