@@ -11,16 +11,114 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use storm_ast::parse_source;
 use storm_editor::{
-    apply_symbol_replace, apply_transactional_batch, apply_transactional_replace, BatchEditItem,
+    apply_symbol_replace, apply_transactional_batch, apply_transactional_replace, restore_files,
+    BatchEditItem, EditJournal, JournalFileSnapshot,
 };
 use storm_spectral::detect_jl_semantic_clones;
 use workspace::WorkspaceIndex;
 
 const MAX_OUTPUT_BYTES: usize = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyMode {
+    None,
+    Syntax,
+    Check,
+}
+
+fn parse_verify_mode(args: &Value) -> Result<VerifyMode, String> {
+    if let Some(v) = args.get("verify").and_then(|v| v.as_str()) {
+        return match v {
+            "none" => Ok(VerifyMode::None),
+            "syntax" => Ok(VerifyMode::Syntax),
+            "check" => Ok(VerifyMode::Check),
+            other => Err(format!(
+                "Invalid verify mode '{}'. Expected 'syntax', 'check', or 'none'.",
+                other
+            )),
+        };
+    }
+    let verify_syntax = args
+        .get("verifySyntax")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    Ok(if verify_syntax {
+        VerifyMode::Syntax
+    } else {
+        VerifyMode::None
+    })
+}
+
+fn preset_command(preset: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match preset {
+        "cargo_check" => Some(("cargo", &["check", "--message-format=short"])),
+        "cargo_test" => Some(("cargo", &["test"])),
+        "dart_analyze" => Some(("dart", &["analyze"])),
+        "tsc" => Some(("npx", &["tsc", "--noEmit"])),
+        "pytest" => Some(("pytest", &["-q"])),
+        _ => None,
+    }
+}
+
+fn detect_check_preset(root: &Path) -> Option<&'static str> {
+    if root.join("Cargo.toml").is_file() {
+        Some("cargo_check")
+    } else if root.join("pubspec.yaml").is_file() {
+        Some("dart_analyze")
+    } else if root.join("tsconfig.json").is_file() {
+        Some("tsc")
+    } else if root.join("pyproject.toml").is_file() || root.join("pytest.ini").is_file() {
+        Some("pytest")
+    } else {
+        None
+    }
+}
+
+fn run_semantic_gate(root: &Path, args: &Value) -> Result<String, String> {
+    let preset = match args.get("checkPreset").and_then(|v| v.as_str()) {
+        Some(p) => p,
+        None => detect_check_preset(root).ok_or_else(|| {
+            "verify='check' could not auto-detect a checker preset; pass checkPreset explicitly."
+                .to_string()
+        })?,
+    };
+    let Some((prog, cmd_args)) = preset_command(preset) else {
+        return Err(format!("Unsupported checkPreset: '{}'", preset));
+    };
+    let timeout = Duration::from_secs(
+        args.get("checkTimeoutSecs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .clamp(5, 300),
+    );
+    match run_command_with_timeout(prog, cmd_args, root, timeout) {
+        Ok(out) if out.status.success() => Ok(preset.to_string()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            let snippet: String = detail.chars().take(1200).collect();
+            Err(format!(
+                "SEMANTIC ROLLBACK: '{}' failed (exit {:?}). Files were restored atomically.\n{}",
+                preset,
+                out.status.code(),
+                snippet
+            ))
+        }
+        Err(e) => Err(format!(
+            "SEMANTIC ROLLBACK: failed to run '{}': {}. Files were restored atomically.",
+            preset, e
+        )),
+    }
+}
 
 fn cap_tool_result(mut result: Value) -> Value {
     if let Some(content) = result.get_mut("content").and_then(|v| v.as_array_mut()) {
@@ -44,7 +142,12 @@ fn cap_tool_result(mut result: Value) -> Value {
     result
 }
 
-fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Value {
+fn handle_tool_call(
+    name: &str,
+    args: &Value,
+    index: &mut WorkspaceIndex,
+    journal: &mut EditJournal,
+) -> Value {
     match name {
         "storm_workspace_map" => {
             index.sync_incremental();
@@ -182,17 +285,57 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
             let Some(new_text) = args.get("newText").and_then(|v| v.as_str()) else {
                 return err_text("Missing required argument: newText");
             };
-            let verify = args
-                .get("verifySyntax")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let mode = match parse_verify_mode(args) {
+                Ok(m) => m,
+                Err(e) => return err_text(e),
+            };
 
             let abs = match index.resolve_safe(rel) {
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let res = apply_transactional_replace(&abs, old_text, new_text, verify);
+            let before_snapshot = fs::read_to_string(&abs).ok().map(|before_content| {
+                vec![JournalFileSnapshot {
+                    path: abs.clone(),
+                    before_content,
+                }]
+            });
+
+            let mut res = apply_transactional_replace(
+                &abs,
+                old_text,
+                new_text,
+                mode != VerifyMode::None,
+            );
             if res.committed {
+                if mode == VerifyMode::Check {
+                    match run_semantic_gate(&index.root, args) {
+                        Ok(preset) => {
+                            res.message = format!(
+                                "{} Semantic gate '{}' passed.",
+                                res.message, preset
+                            );
+                        }
+                        Err(err_msg) => {
+                            if let Some(snaps) = before_snapshot.as_ref() {
+                                let _ = restore_files(snaps);
+                            }
+                            res.committed = false;
+                            res.rolled_back = true;
+                            res.message = err_msg;
+                            return json!({
+                                "isError": true,
+                                "content": [{
+                                    "type": "text",
+                                    "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                                }]
+                            });
+                        }
+                    }
+                }
+                if let Some(snaps) = before_snapshot {
+                    res.tx_id = Some(journal.record("storm_edit_tx", snaps));
+                }
                 index.sync_incremental();
                 ok_json(&res)
             } else {
@@ -215,17 +358,57 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
             let Some(new_src) = args.get("newSource").and_then(|v| v.as_str()) else {
                 return err_text("Missing required argument: newSource");
             };
-            let verify = args
-                .get("verifySyntax")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let mode = match parse_verify_mode(args) {
+                Ok(m) => m,
+                Err(e) => return err_text(e),
+            };
 
             let abs = match index.resolve_safe(rel) {
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let res = apply_symbol_replace(&abs, sym_name, new_src, verify);
+            let before_snapshot = fs::read_to_string(&abs).ok().map(|before_content| {
+                vec![JournalFileSnapshot {
+                    path: abs.clone(),
+                    before_content,
+                }]
+            });
+
+            let mut res = apply_symbol_replace(
+                &abs,
+                sym_name,
+                new_src,
+                mode != VerifyMode::None,
+            );
             if res.committed {
+                if mode == VerifyMode::Check {
+                    match run_semantic_gate(&index.root, args) {
+                        Ok(preset) => {
+                            res.message = format!(
+                                "{} Semantic gate '{}' passed.",
+                                res.message, preset
+                            );
+                        }
+                        Err(err_msg) => {
+                            if let Some(snaps) = before_snapshot.as_ref() {
+                                let _ = restore_files(snaps);
+                            }
+                            res.committed = false;
+                            res.rolled_back = true;
+                            res.message = err_msg;
+                            return json!({
+                                "isError": true,
+                                "content": [{
+                                    "type": "text",
+                                    "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                                }]
+                            });
+                        }
+                    }
+                }
+                if let Some(snaps) = before_snapshot {
+                    res.tx_id = Some(journal.record("storm_edit_symbol", snaps));
+                }
                 index.sync_incremental();
                 ok_json(&res)
             } else {
@@ -286,12 +469,13 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
             let Some(arr) = args.get("edits").and_then(|v| v.as_array()) else {
                 return err_text("Missing required argument: edits (array)");
             };
-            let verify = args
-                .get("verifySyntax")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let mode = match parse_verify_mode(args) {
+                Ok(m) => m,
+                Err(e) => return err_text(e),
+            };
 
             let mut items = Vec::with_capacity(arr.len());
+            let mut snapshots = Vec::with_capacity(arr.len());
             for (i, entry) in arr.iter().enumerate() {
                 let Some(rel) = entry.get("filePath").and_then(|v| v.as_str()) else {
                     return err_text(format!("Edit #{} missing filePath", i));
@@ -306,6 +490,12 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
                     Ok(p) => p,
                     Err(e) => return err_text(format!("Edit #{} rejected: {}", i, e)),
                 };
+                if let Ok(before_content) = fs::read_to_string(&abs) {
+                    snapshots.push(JournalFileSnapshot {
+                        path: abs.clone(),
+                        before_content,
+                    });
+                }
                 items.push(BatchEditItem {
                     path: abs,
                     old_text: old_text.to_string(),
@@ -313,8 +503,51 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
                 });
             }
 
-            let res = apply_transactional_batch(&items, verify);
+            let mut res = apply_transactional_batch(&items, mode != VerifyMode::None);
             if res.committed {
+                if mode == VerifyMode::Check {
+                    match run_semantic_gate(&index.root, args) {
+                        Ok(preset) => {
+                            res.message = format!(
+                                "{} Semantic gate '{}' passed.",
+                                res.message, preset
+                            );
+                        }
+                        Err(err_msg) => {
+                            let _ = restore_files(&snapshots);
+                            res.committed = false;
+                            res.rolled_back = true;
+                            res.files_modified = 0;
+                            res.message = err_msg;
+                            return json!({
+                                "isError": true,
+                                "content": [{
+                                    "type": "text",
+                                    "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                                }]
+                            });
+                        }
+                    }
+                }
+                if !snapshots.is_empty() {
+                    res.tx_id = Some(journal.record("storm_edit_batch", snapshots));
+                }
+                index.sync_incremental();
+                ok_json(&res)
+            } else {
+                json!({
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                    }]
+                })
+            }
+        }
+        "storm_undo" => {
+            let tx_id = args.get("txId").and_then(|v| v.as_str());
+            let res = journal.undo(tx_id);
+            if res.undone {
                 index.sync_incremental();
                 ok_json(&res)
             } else {
@@ -402,13 +635,8 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
                     .unwrap_or(60)
                     .clamp(5, 300),
             );
-            let (prog, cmd_args): (&str, &[&str]) = match preset {
-                "cargo_check" => ("cargo", &["check", "--message-format=short"]),
-                "cargo_test" => ("cargo", &["test"]),
-                "dart_analyze" => ("dart", &["analyze"]),
-                "tsc" => ("npx", &["tsc", "--noEmit"]),
-                "pytest" => ("pytest", &["-q"]),
-                _ => return err_text(format!("Unsupported preset: '{}'", preset)),
+            let Some((prog, cmd_args)) = preset_command(preset) else {
+                return err_text(format!("Unsupported preset: '{}'", preset));
             };
             match run_command_with_timeout(prog, cmd_args, &index.root, timeout) {
                 Ok(out) => ok_json(&json!({
@@ -445,8 +673,13 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    eprintln!("[StormMCP v{}] Indexing workspace: {}", env!("CARGO_PKG_VERSION"), root.display());
+    eprintln!(
+        "[StormMCP v{}] Indexing workspace: {}",
+        env!("CARGO_PKG_VERSION"),
+        root.display()
+    );
     let mut index = WorkspaceIndex::new(root);
+    let mut journal = EditJournal::new();
     eprintln!(
         "[StormMCP v{}] Ready ({} files indexed via native Tree-Sitter)",
         env!("CARGO_PKG_VERSION"),
@@ -527,7 +760,7 @@ fn main() {
                     .and_then(|p| p.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let res = handle_tool_call(tool_name, &tool_args, &mut index);
+                let res = handle_tool_call(tool_name, &tool_args, &mut index, &mut journal);
                 Some(JsonRpcResponse {
                     jsonrpc: "2.0",
                     id: req_id,
@@ -598,7 +831,7 @@ fn main() {
                         .and_then(|v| v.as_str())
                         .unwrap_or("src/main.rs");
                     let prompt = format!(
-                        "Safely refactor '{}' using StormMCP v{}: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch, and (4) run storm_run_check to verify compilation.",
+                        "Safely refactor '{}' using StormMCP v{}: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch with verify='check', and (4) use storm_undo to revert any transaction if needed.",
                         target,
                         env!("CARGO_PKG_VERSION")
                     );

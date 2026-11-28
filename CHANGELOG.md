@@ -2,6 +2,12 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.4.0] - 2026-11-28
+- **Semantic Rollback Gate (`verify: "syntax" | "check" | "none"`):** `storm_edit_tx`, `storm_edit_symbol`, and `storm_edit_batch` now support `verify: "check"` (with auto-detected or explicit `checkPreset`: `cargo_check`, `cargo_test`, `dart_analyze`, `tsc`, `pytest`). If compilation/type-checking fails, all modified files are atomically restored to their pre-edit state and compiler diagnostics are returned to the agent.
+- **Session Edit Journal & `storm_undo` (16 MCP tools):** Every committed edit transaction records a `tx_id` (`tx-0001`, ...) and pre-edit file snapshots; `storm_undo` atomically reverts the latest transaction or a specific `txId`.
+- **Real Git-History Eval (`scripts/git_history_eval.py`):** Evaluates `storm_pack_context` vs a budget-matched `grep` baseline on real multi-file git commits (initial run on `BurntSushi/ripgrep`: 9x recall and 3x commit hit-rate vs grep at equal 4k token budget).
+- **44 Total Workspace Tests:** Added 1 journal unit test in `storm-editor` and 3 E2E JSON-RPC tests in `mcp_integration.rs` covering semantic type-error rollback, `storm_undo`, and multi-file batch undo.
+
 ## [0.3.2] - 2026-11-28
 - **Spectral Context Packing Precision (`storm-spectral`):** Added an adaptive `min_relevance` cutoff (`max(max_neighbor_score * 0.15, 1e-4)`) in `pack_context_multi_seed` so disconnected and distant low-relevance noise files are excluded instead of filling the remaining token budget.
 - **Expanded E2E Test Suite (`storm-server`):** Added 24 end-to-end JSON-RPC `stdio` integration tests in `crates/storm-server/tests/mcp_integration.rs` verifying mtime preservation on rollback, zero leftover temp files, symlink/absolute-path escape rejection, malformed JSON recovery, incremental late-file indexing, and workspace switching (40 total workspace tests).

@@ -69,7 +69,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_pack_context",
                 "annotations": ro_local,
-                "description": "Token-Budgeted Context Packer: runs Personalized PageRank seeded at a target file and solves a value-density Knapsack to pack the target file + highest-relevance neighbor AST signatures strictly within `budgetTokens`.",
+                "description": "Token-Budgeted Context Packer: runs Personalized PageRank seeded at a target file with adaptive relevance cutoff and solves a value-density Knapsack strictly within `budgetTokens`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -121,14 +121,17 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_edit_tx",
                 "annotations": write_tx,
-                "description": "Transactional AST-Verified Single-File Editor: validates unique match, compares Tree-Sitter syntax error signatures BEFORE writing, and commits atomically via temp file + fsync + rename.",
+                "description": "Transactional AST & Compiler-Gated Single-File Editor: supports `verify` (`syntax`, `check`, or `none`), records an undoable `tx_id`, and rolls back atomically on syntax or compiler failure.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "filePath": { "type": "string" },
                         "oldText": { "type": "string", "description": "Exact unique snippet to replace" },
                         "newText": { "type": "string", "description": "Replacement snippet" },
-                        "verifySyntax": { "type": "boolean", "description": "Enforce Tree-Sitter AST rollback guard (default: true)" }
+                        "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (Tree-Sitter AST, default), 'check' (AST + compiler/type-checker rollback gate), or 'none'" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
+                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
                     },
                     "required": ["filePath", "oldText", "newText"]
                 }
@@ -136,14 +139,17 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_edit_symbol",
                 "annotations": write_tx,
-                "description": "Surgical AST Symbol Editor: replaces a unique function, struct, class, or impl block by symbol name using exact Tree-Sitter byte spans — no fragile oldText copy-paste — with atomic fsync+rename and automatic syntax rollback.",
+                "description": "Surgical AST Symbol Editor: replaces a unique function, struct, class, or impl block by symbol name using exact Tree-Sitter byte spans with optional `verify='check'` compiler rollback gate and undoable `tx_id`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "filePath": { "type": "string" },
                         "symbolName": { "type": "string", "description": "Exact symbol name to replace" },
                         "newSource": { "type": "string", "description": "Complete replacement source for that symbol" },
-                        "verifySyntax": { "type": "boolean", "description": "Enforce Tree-Sitter AST rollback guard (default: true)" }
+                        "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check' (AST + compiler rollback gate), or 'none'" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
+                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
                     },
                     "required": ["filePath", "symbolName", "newSource"]
                 }
@@ -162,7 +168,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_edit_batch",
                 "annotations": write_tx,
-                "description": "All-or-Nothing Multi-File Atomic Editor: validates all edits and Tree-Sitter AST syntax across every file in memory BEFORE writing; rolls back ALL files if any single edit fails.",
+                "description": "All-or-Nothing Multi-File Atomic Editor: validates all edits in memory, supports `verify='check'` compiler rollback across ALL files, and records a single undoable `tx_id`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -179,9 +185,23 @@ pub fn tool_definitions() -> Value {
                                 "required": ["filePath", "oldText", "newText"]
                             }
                         },
-                        "verifySyntax": { "type": "boolean", "description": "Enforce Tree-Sitter AST All-or-Nothing guard (default: true)" }
+                        "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check' (AST + compiler rollback gate), or 'none'" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
+                        "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" }
                     },
                     "required": ["edits"]
+                }
+            },
+            {
+                "name": "storm_undo",
+                "annotations": write_tx,
+                "description": "Atomically reverts the latest committed edit transaction (or a specific `txId`) from the session edit journal.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "txId": { "type": "string", "description": "Optional transaction ID (e.g. 'tx-0001'); omits to undo the most recent committed transaction" }
+                    }
                 }
             },
             {
@@ -266,7 +286,7 @@ pub fn prompt_definitions() -> Value {
         "prompts": [
             {
                 "name": "storm_safe_refactor",
-                "description": "Pack optimal context with Personalized PageRank, check Katz blast risk, apply atomic symbol/multi-file AST edits, and verify with compiler checks.",
+                "description": "Pack optimal context with Personalized PageRank, check Katz blast risk, apply atomic symbol/multi-file edits with verify='check', and undo safely if needed.",
                 "arguments": [
                     { "name": "targetFile", "description": "Target file to refactor", "required": true }
                 ]

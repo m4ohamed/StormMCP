@@ -10,6 +10,8 @@ use storm_ast::{find_unique_symbol, parse_source, SyntaxIssue};
 pub struct TxEditResult {
     pub committed: bool,
     pub rolled_back: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
     pub file: String,
     pub message: String,
     pub syntax_errors: Vec<SyntaxIssue>,
@@ -28,9 +30,120 @@ pub struct BatchEditItem {
 pub struct BatchTxResult {
     pub committed: bool,
     pub rolled_back: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
     pub files_modified: usize,
     pub message: String,
     pub results: Vec<TxEditResult>,
+}
+
+#[derive(Debug, Clone)]
+pub struct JournalFileSnapshot {
+    pub path: PathBuf,
+    pub before_content: String,
+}
+
+#[derive(Debug, Clone)]
+struct JournalEntry {
+    tx_id: String,
+    tool: String,
+    snapshots: Vec<JournalFileSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoResult {
+    pub undone: bool,
+    pub tx_id: String,
+    pub tool: String,
+    pub files_restored: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
+pub struct EditJournal {
+    entries: Vec<JournalEntry>,
+    next_seq: u64,
+}
+
+impl EditJournal {
+    const MAX_ENTRIES: usize = 50;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&mut self, tool: impl Into<String>, snapshots: Vec<JournalFileSnapshot>) -> String {
+        self.next_seq += 1;
+        let tx_id = format!("tx-{:04}", self.next_seq);
+        self.entries.push(JournalEntry {
+            tx_id: tx_id.clone(),
+            tool: tool.into(),
+            snapshots,
+        });
+        if self.entries.len() > Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        tx_id
+    }
+
+    pub fn undo(&mut self, tx_id: Option<&str>) -> UndoResult {
+        let entry = match tx_id {
+            Some(id) => {
+                let Some(pos) = self.entries.iter().position(|e| e.tx_id == id) else {
+                    return UndoResult {
+                        undone: false,
+                        tx_id: id.to_string(),
+                        tool: String::new(),
+                        files_restored: 0,
+                        message: format!("Transaction '{}' not found in edit journal.", id),
+                    };
+                };
+                self.entries.remove(pos)
+            }
+            None => match self.entries.pop() {
+                Some(e) => e,
+                None => {
+                    return UndoResult {
+                        undone: false,
+                        tx_id: String::new(),
+                        tool: String::new(),
+                        files_restored: 0,
+                        message: "Edit journal is empty; nothing to undo.".to_string(),
+                    };
+                }
+            },
+        };
+
+        match restore_files(&entry.snapshots) {
+            Ok(n) => UndoResult {
+                undone: true,
+                tx_id: entry.tx_id.clone(),
+                tool: entry.tool.clone(),
+                files_restored: n,
+                message: format!(
+                    "Undid transaction '{}' ({}) and restored {} file(s) atomically.",
+                    entry.tx_id, entry.tool, n
+                ),
+            },
+            Err(err) => UndoResult {
+                undone: false,
+                tx_id: entry.tx_id,
+                tool: entry.tool,
+                files_restored: 0,
+                message: format!("Undo failed while restoring files: {}", err),
+            },
+        }
+    }
+}
+
+pub fn restore_files(snapshots: &[JournalFileSnapshot]) -> Result<usize, String> {
+    let mut restored = 0usize;
+    for snap in snapshots.iter().rev() {
+        atomic_write_file(&snap.path, snap.before_content.as_bytes())
+            .map_err(|e| format!("failed to restore '{}': {}", snap.path.display(), e))?;
+        restored += 1;
+    }
+    Ok(restored)
 }
 
 fn error_multiset(issues: &[SyntaxIssue]) -> HashMap<(String, String), usize> {
@@ -115,6 +228,7 @@ pub fn apply_transactional_replace(
     batch.results.into_iter().next().unwrap_or(TxEditResult {
         committed: false,
         rolled_back: true,
+        tx_id: None,
         file: path.display().to_string(),
         message: batch.message,
         syntax_errors: Vec::new(),
@@ -131,6 +245,7 @@ pub fn apply_transactional_batch(
         return BatchTxResult {
             committed: false,
             rolled_back: false,
+            tx_id: None,
             files_modified: 0,
             message: "No edits provided in batch.".to_string(),
             results: Vec::new(),
@@ -158,6 +273,7 @@ pub fn apply_transactional_batch(
                 results.push(TxEditResult {
                     committed: false,
                     rolled_back: true,
+                    tx_id: None,
                     file: file_display,
                     message: format!("Failed to read target file: {}", e),
                     syntax_errors: Vec::new(),
@@ -175,6 +291,7 @@ pub fn apply_transactional_batch(
             results.push(TxEditResult {
                 committed: false,
                 rolled_back: true,
+                tx_id: None,
                 file: file_display,
                 message: "Target `oldText` was not found in file.".to_string(),
                 syntax_errors: Vec::new(),
@@ -188,6 +305,7 @@ pub fn apply_transactional_batch(
             results.push(TxEditResult {
                 committed: false,
                 rolled_back: true,
+                tx_id: None,
                 file: file_display,
                 message: format!(
                     "Ambiguous edit: `oldText` matched {} locations.",
@@ -212,6 +330,7 @@ pub fn apply_transactional_batch(
                 results.push(TxEditResult {
                     committed: false,
                     rolled_back: true,
+                    tx_id: None,
                     file: file_display,
                     message: format!(
                         "ATOMIC ROLLBACK: Edit introduced {} new Tree-Sitter syntax error(s). Disk was NOT modified.",
@@ -235,6 +354,7 @@ pub fn apply_transactional_batch(
         results.push(TxEditResult {
             committed: false,
             rolled_back: false,
+            tx_id: None,
             file: file_display,
             message: "Validated in memory.".to_string(),
             syntax_errors: Vec::new(),
@@ -251,6 +371,7 @@ pub fn apply_transactional_batch(
         return BatchTxResult {
             committed: false,
             rolled_back: true,
+            tx_id: None,
             files_modified: 0,
             message: "ALL-OR-NOTHING ROLLBACK: One or more edits failed validation. Zero files were modified."
                 .to_string(),
@@ -273,6 +394,7 @@ pub fn apply_transactional_batch(
             return BatchTxResult {
                 committed: false,
                 rolled_back: true,
+                tx_id: None,
                 files_modified: 0,
                 message: format!(
                     "ALL-OR-NOTHING ROLLBACK: Disk write failed on '{}'; restored {} previously written file(s).",
@@ -295,6 +417,7 @@ pub fn apply_transactional_batch(
     BatchTxResult {
         committed: true,
         rolled_back: false,
+        tx_id: None,
         files_modified: prepared.len(),
         message: format!(
             "All {} file(s) verified by Tree-Sitter AST and committed atomically.",
@@ -317,6 +440,7 @@ pub fn apply_symbol_replace(
             return TxEditResult {
                 committed: false,
                 rolled_back: false,
+                tx_id: None,
                 file: file_display,
                 message: format!("Failed to read target file: {}", e),
                 syntax_errors: Vec::new(),
@@ -333,6 +457,7 @@ pub fn apply_symbol_replace(
             return TxEditResult {
                 committed: false,
                 rolled_back: false,
+                tx_id: None,
                 file: file_display,
                 message: e,
                 syntax_errors: Vec::new(),
@@ -356,6 +481,7 @@ pub fn apply_symbol_replace(
             return TxEditResult {
                 committed: false,
                 rolled_back: true,
+                tx_id: None,
                 file: file_display,
                 message: format!(
                     "ATOMIC ROLLBACK: Symbol '{}' replacement introduced {} new Tree-Sitter syntax error(s). Disk was NOT modified.",
@@ -373,6 +499,7 @@ pub fn apply_symbol_replace(
         Ok(()) => TxEditResult {
             committed: true,
             rolled_back: false,
+            tx_id: None,
             file: file_display,
             message: format!(
                 "Symbol '{}' (L{}-L{}) replaced via Tree-Sitter byte span and committed atomically.",
@@ -385,6 +512,7 @@ pub fn apply_symbol_replace(
         Err(e) => TxEditResult {
             committed: false,
             rolled_back: true,
+            tx_id: None,
             file: file_display,
             message: format!("Atomic disk commit failed: {}", e),
             syntax_errors: Vec::new(),
@@ -411,13 +539,13 @@ mod tests {
             &[
                 BatchEditItem {
                     path: f1.clone(),
-                    old_text: "1".into(),
-                    new_text: "10".into(),
+                    old_text: "{ 1 }".into(),
+                    new_text: "{ 10 }".into(),
                 },
                 BatchEditItem {
                     path: f2.clone(),
-                    old_text: "2".into(),
-                    new_text: ";;; {{{ broken".into(),
+                    old_text: "{ 2 }".into(),
+                    new_text: "{ ;;; {{{ broken".into(),
                 },
             ],
             true,
@@ -446,6 +574,33 @@ mod tests {
         let ok = apply_symbol_replace(&f, "greet", "pub fn greet() -> &'static str { \"hello\" }", true);
         assert!(ok.committed);
         assert!(fs::read_to_string(&f).unwrap().contains("hello"));
+
+        let _ = fs::remove_file(&f);
+    }
+
+    #[test]
+    fn journal_records_and_undoes_transactions_atomically() {
+        let f = std::env::temp_dir().join("storm_journal_test.rs");
+        let orig = "pub fn v() -> i32 { 1 }\n";
+        fs::write(&f, orig).unwrap();
+
+        let mut journal = EditJournal::new();
+        let tx = journal.record(
+            "storm_edit_tx",
+            vec![JournalFileSnapshot {
+                path: f.clone(),
+                before_content: orig.to_string(),
+            }],
+        );
+        fs::write(&f, "pub fn v() -> i32 { 99 }\n").unwrap();
+
+        let undo = journal.undo(Some(&tx));
+        assert!(undo.undone);
+        assert_eq!(undo.files_restored, 1);
+        assert_eq!(fs::read_to_string(&f).unwrap(), orig);
+
+        let empty = journal.undo(None);
+        assert!(!empty.undone);
 
         let _ = fs::remove_file(&f);
     }

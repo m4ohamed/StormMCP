@@ -159,11 +159,12 @@ fn initialize_ping_and_tool_list() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names.len(), 15, "tool count changed: {names:?}");
+    assert_eq!(names.len(), 16, "tool count changed: {names:?}");
     for expected in [
         "storm_edit_tx",
         "storm_edit_batch",
         "storm_edit_symbol",
+        "storm_undo",
         "storm_pack_context",
         "storm_read_slice",
     ] {
@@ -625,4 +626,102 @@ fn set_workspace_switches_root_and_rejects_missing_dir() {
     );
     assert!(!is_error(&r));
     assert_eq!(text_json(&r)["indexedFiles"], 2);
+}
+
+// ---------------------------------------------------------------------------
+// v0.4.0: Semantic Gate (verify="check") & Edit Journal (storm_undo)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn edit_tx_semantic_gate_rolls_back_type_error_and_commits_valid_rust() {
+    let mut h = Harness::new();
+    h.write(
+        "Cargo.toml",
+        "[package]\nname = \"tiny_gate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let orig = "pub fn add_one(x: i32) -> i32 { x + 1 }\n";
+    h.write("src/lib.rs", orig);
+
+    // Syntactically valid Rust, but type-broken (`&str` returned for `i32`).
+    let bad = h.call(
+        "storm_edit_tx",
+        json!({
+            "filePath": "src/lib.rs",
+            "oldText": "{ x + 1 }",
+            "newText": "{ \"type_error\" }",
+            "verify": "check"
+        }),
+    );
+    assert!(is_error(&bad), "semantic gate must reject type error: {}", text(&bad));
+    let bad_res = text_json(&bad);
+    assert_eq!(bad_res["committed"].as_bool(), Some(false));
+    assert_eq!(bad_res["rolled_back"].as_bool(), Some(true));
+    assert!(bad_res["message"].as_str().unwrap().contains("SEMANTIC ROLLBACK"));
+    assert_eq!(h.read("src/lib.rs"), orig, "disk must be restored after semantic rollback");
+
+    // Valid edit passes both Tree-Sitter and `cargo check`.
+    let ok = h.call(
+        "storm_edit_tx",
+        json!({
+            "filePath": "src/lib.rs",
+            "oldText": "{ x + 1 }",
+            "newText": "{ x + 2 }",
+            "verify": "check"
+        }),
+    );
+    assert!(!is_error(&ok), "{}", text(&ok));
+    let ok_res = text_json(&ok);
+    assert_eq!(ok_res["committed"].as_bool(), Some(true));
+    assert!(ok_res["tx_id"].as_str().is_some());
+    assert_eq!(h.read("src/lib.rs"), "pub fn add_one(x: i32) -> i32 { x + 2 }\n");
+}
+
+#[test]
+fn storm_undo_reverts_last_committed_transaction_and_handles_empty_journal() {
+    let mut h = Harness::new();
+    h.write("a.rs", FILE_A);
+
+    let r = h.call(
+        "storm_edit_tx",
+        json!({"filePath": "a.rs", "oldText": "{ 1 }", "newText": "{ 99 }"}),
+    );
+    assert!(!is_error(&r), "{}", text(&r));
+    let tx_id = text_json(&r)["tx_id"].as_str().unwrap().to_string();
+    assert_eq!(h.read("a.rs"), "pub fn a() -> i32 { 99 }\n");
+
+    let u = h.call("storm_undo", json!({"txId": tx_id}));
+    assert!(!is_error(&u), "{}", text(&u));
+    let u_res = text_json(&u);
+    assert_eq!(u_res["undone"].as_bool(), Some(true));
+    assert_eq!(u_res["files_restored"], 1);
+    assert_eq!(h.read("a.rs"), FILE_A);
+
+    let empty = h.call("storm_undo", json!({}));
+    assert!(is_error(&empty));
+}
+
+#[test]
+fn edit_batch_undo_restores_all_files_atomically() {
+    let mut h = Harness::new();
+    h.write("a.rs", FILE_A);
+    h.write("b.rs", FILE_B);
+
+    let r = h.call(
+        "storm_edit_batch",
+        json!({"edits": [
+            {"filePath": "a.rs", "oldText": "{ 1 }", "newText": "{ 11 }"},
+            {"filePath": "b.rs", "oldText": "{ 2 }", "newText": "{ 22 }"}
+        ]}),
+    );
+    assert!(!is_error(&r), "{}", text(&r));
+    assert!(h.read("a.rs").contains("{ 11 }"));
+    assert!(h.read("b.rs").contains("{ 22 }"));
+
+    let u = h.call("storm_undo", json!({}));
+    assert!(!is_error(&u), "{}", text(&u));
+    let u_res = text_json(&u);
+    assert_eq!(u_res["undone"].as_bool(), Some(true));
+    assert_eq!(u_res["files_restored"], 2);
+    assert_eq!(h.read("a.rs"), FILE_A);
+    assert_eq!(h.read("b.rs"), FILE_B);
 }
