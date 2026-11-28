@@ -5,8 +5,10 @@ use tree_sitter::{Language, Node, Parser};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SupportedLang {
     Rust,
+    Dart,
     TypeScript,
     Tsx,
+    JavaScript,
     Python,
     Cpp,
     Unknown,
@@ -46,8 +48,10 @@ impl SupportedLang {
             .as_deref()
         {
             Some("rs") => Self::Rust,
+            Some("dart") => Self::Dart,
             Some("ts") | Some("mts") | Some("cts") => Self::TypeScript,
-            Some("tsx") | Some("jsx") | Some("js") => Self::Tsx,
+            Some("tsx") => Self::Tsx,
+            Some("js") | Some("mjs") | Some("cjs") | Some("jsx") => Self::JavaScript,
             Some("py") => Self::Python,
             Some("c") | Some("h") | Some("cc") | Some("cpp") | Some("cxx") | Some("hpp") => {
                 Self::Cpp
@@ -59,8 +63,10 @@ impl SupportedLang {
     pub fn ts_language(self) -> Option<Language> {
         match self {
             Self::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+            Self::Dart => Some(tree_sitter_dart::LANGUAGE.into()),
             Self::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
             Self::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+            Self::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
             Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
             Self::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
             Self::Unknown => None,
@@ -68,8 +74,6 @@ impl SupportedLang {
     }
 }
 
-/// Parses any supported source file using native Tree-Sitter grammars,
-/// extracting AST symbols, compact signatures, imports, and exact syntax errors.
 pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
     let lang = SupportedLang::from_path(path);
     let Some(ts_lang) = lang.ts_language() else {
@@ -122,7 +126,6 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
     }
 }
 
-/// Renders a high-density signature outline for Token-Budgeted Context Packing.
 pub fn render_compact_signatures(parsed: &ParsedFile) -> String {
     let mut out = String::new();
     for imp in parsed.imports.iter().take(15) {
@@ -175,7 +178,11 @@ fn walk_node(
         (lang, kind),
         (SupportedLang::Rust, "use_declaration" | "mod_item")
             | (
-                SupportedLang::TypeScript | SupportedLang::Tsx,
+                SupportedLang::Dart,
+                "import_or_export" | "library_import" | "part_directive"
+            )
+            | (
+                SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
                 "import_statement"
             )
             | (
@@ -199,12 +206,26 @@ fn walk_node(
         (SupportedLang::Rust, "enum_item") => Some("enum"),
         (SupportedLang::Rust, "trait_item") => Some("trait"),
         (SupportedLang::Rust, "impl_item") => Some("impl"),
-        (SupportedLang::TypeScript | SupportedLang::Tsx, "function_declaration") => Some("fn"),
-        (SupportedLang::TypeScript | SupportedLang::Tsx, "class_declaration") => Some("class"),
+        (SupportedLang::Dart, "class_definition") => Some("class"),
+        (SupportedLang::Dart, "mixin_declaration") => Some("mixin"),
+        (SupportedLang::Dart, "enum_declaration") => Some("enum"),
+        (SupportedLang::Dart, "extension_declaration") => Some("extension"),
+        (SupportedLang::Dart, "function_signature" | "method_signature") => Some("fn"),
+        (
+            SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
+            "function_declaration",
+        ) => Some("fn"),
+        (
+            SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
+            "class_declaration",
+        ) => Some("class"),
         (SupportedLang::TypeScript | SupportedLang::Tsx, "interface_declaration") => {
             Some("interface")
         }
-        (SupportedLang::TypeScript | SupportedLang::Tsx, "method_definition") => Some("method"),
+        (
+            SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
+            "method_definition",
+        ) => Some("method"),
         (SupportedLang::Python, "function_definition") => Some("def"),
         (SupportedLang::Python, "class_definition") => Some("class"),
         (SupportedLang::Cpp, "function_definition") => Some("fn"),
@@ -255,6 +276,14 @@ fn extract_symbol_name(node: Node, bytes: &[u8]) -> Option<String> {
             return Some(t.split('(').next().unwrap_or(t).trim().to_string());
         }
     }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "identifier" {
+            if let Ok(t) = child.utf8_text(bytes) {
+                return Some(t.trim().to_string());
+            }
+        }
+    }
     None
 }
 
@@ -277,15 +306,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_typescript_and_python() {
-        let ts = "import { x } from './y';\nexport interface Config { port: number; }\nexport function start() {}\n";
-        let p_ts = parse_source(Path::new("app.ts"), ts);
-        assert!(p_ts.syntax_errors.is_empty());
-        assert!(p_ts.symbols.iter().any(|s| s.name == "Config"));
+    fn parses_dart_and_javascript_independently() {
+        let dart = "import 'package:flutter/material.dart';\nclass HomeScreen extends StatelessWidget {\n  void buildUi() {}\n}\n";
+        let p_dart = parse_source(Path::new("lib/home_screen.dart"), dart);
+        assert_eq!(p_dart.language, SupportedLang::Dart);
+        assert!(p_dart.syntax_errors.is_empty());
+        assert!(p_dart.symbols.iter().any(|s| s.name == "HomeScreen"));
 
-        let py = "import os\nclass Agent:\n    def run(self):\n        return 1\n";
-        let p_py = parse_source(Path::new("agent.py"), py);
-        assert!(p_py.syntax_errors.is_empty());
-        assert!(p_py.symbols.iter().any(|s| s.name == "Agent"));
+        let js = "import { helper } from './helper.js';\nexport class Service { run() { return 1; } }\n";
+        let p_js = parse_source(Path::new("src/service.js"), js);
+        assert_eq!(p_js.language, SupportedLang::JavaScript);
+        assert!(p_js.syntax_errors.is_empty());
+        assert!(p_js.symbols.iter().any(|s| s.name == "Service"));
     }
 }

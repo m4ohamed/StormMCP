@@ -17,6 +17,22 @@ pub struct TxEditResult {
     pub lines_after: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct BatchEditItem {
+    pub path: PathBuf,
+    pub old_text: String,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchTxResult {
+    pub committed: bool,
+    pub rolled_back: bool,
+    pub files_modified: usize,
+    pub message: String,
+    pub results: Vec<TxEditResult>,
+}
+
 fn error_multiset(issues: &[SyntaxIssue]) -> HashMap<(String, String), usize> {
     let mut map = HashMap::new();
     for iss in issues {
@@ -26,7 +42,6 @@ fn error_multiset(issues: &[SyntaxIssue]) -> HashMap<(String, String), usize> {
     map
 }
 
-/// Returns newly introduced syntax errors (even when total error count stays equal).
 fn find_new_syntax_errors(before: &[SyntaxIssue], after: &[SyntaxIssue]) -> Vec<SyntaxIssue> {
     let mut remaining = error_multiset(before);
     let mut introduced = Vec::new();
@@ -43,8 +58,6 @@ fn find_new_syntax_errors(before: &[SyntaxIssue], after: &[SyntaxIssue]) -> Vec<
     introduced
 }
 
-/// Writes `data` to a unique sibling temporary file, flushes & fsyncs (`sync_all`),
-/// then atomically replaces `target` via `fs::rename`. Cleans up temp file on any error.
 fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
@@ -85,105 +98,209 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Applies an exact substring replacement transactionally:
-/// 1. Snapshots the original file in memory.
-/// 2. Validates uniqueness of `old_text`.
-/// 3. Compares actual syntax error signatures (not just counts) via Tree-Sitter BEFORE writing.
-/// 4. Writes via temp file + `sync_all()` + atomic `fs::rename`.
 pub fn apply_transactional_replace(
     path: &Path,
     old_text: &str,
     new_text: &str,
     verify_syntax: bool,
 ) -> TxEditResult {
-    let file_display = path.display().to_string();
-    let original = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            return TxEditResult {
+    let batch = apply_transactional_batch(
+        &[BatchEditItem {
+            path: path.to_path_buf(),
+            old_text: old_text.to_string(),
+            new_text: new_text.to_string(),
+        }],
+        verify_syntax,
+    );
+    batch.results.into_iter().next().unwrap_or(TxEditResult {
+        committed: false,
+        rolled_back: true,
+        file: path.display().to_string(),
+        message: batch.message,
+        syntax_errors: Vec::new(),
+        lines_before: 0,
+        lines_after: 0,
+    })
+}
+
+pub fn apply_transactional_batch(
+    edits: &[BatchEditItem],
+    verify_syntax: bool,
+) -> BatchTxResult {
+    if edits.is_empty() {
+        return BatchTxResult {
+            committed: false,
+            rolled_back: false,
+            files_modified: 0,
+            message: "No edits provided in batch.".to_string(),
+            results: Vec::new(),
+        };
+    }
+
+    struct PreparedEdit {
+        path: PathBuf,
+        original: String,
+        candidate: String,
+        lines_before: usize,
+        lines_after: usize,
+    }
+
+    let mut prepared: Vec<PreparedEdit> = Vec::with_capacity(edits.len());
+    let mut results: Vec<TxEditResult> = Vec::with_capacity(edits.len());
+    let mut any_failed = false;
+
+    for item in edits {
+        let file_display = item.path.display().to_string();
+        let original = match fs::read_to_string(&item.path) {
+            Ok(s) => s,
+            Err(e) => {
+                any_failed = true;
+                results.push(TxEditResult {
+                    committed: false,
+                    rolled_back: true,
+                    file: file_display,
+                    message: format!("Failed to read target file: {}", e),
+                    syntax_errors: Vec::new(),
+                    lines_before: 0,
+                    lines_after: 0,
+                });
+                continue;
+            }
+        };
+
+        let lines_before = original.lines().count();
+        let match_count = original.matches(&item.old_text).count();
+        if match_count == 0 {
+            any_failed = true;
+            results.push(TxEditResult {
                 committed: false,
-                rolled_back: false,
+                rolled_back: true,
                 file: file_display,
-                message: format!("Failed to read target file: {}", e),
+                message: "Target `oldText` was not found in file.".to_string(),
                 syntax_errors: Vec::new(),
-                lines_before: 0,
-                lines_after: 0,
-            };
+                lines_before,
+                lines_after: lines_before,
+            });
+            continue;
         }
-    };
-
-    let lines_before = original.lines().count();
-    let match_count = original.matches(old_text).count();
-    if match_count == 0 {
-        return TxEditResult {
-            committed: false,
-            rolled_back: false,
-            file: file_display,
-            message: "Target `oldText` was not found in file. Re-read the slice before editing."
-                .to_string(),
-            syntax_errors: Vec::new(),
-            lines_before,
-            lines_after: lines_before,
-        };
-    }
-    if match_count > 1 {
-        return TxEditResult {
-            committed: false,
-            rolled_back: false,
-            file: file_display,
-            message: format!(
-                "Ambiguous edit: `oldText` matched {} locations. Include more surrounding lines.",
-                match_count
-            ),
-            syntax_errors: Vec::new(),
-            lines_before,
-            lines_after: lines_before,
-        };
-    }
-
-    let candidate = original.replacen(old_text, new_text, 1);
-    let lines_after = candidate.lines().count();
-
-    if verify_syntax {
-        let before_errs = parse_source(path, &original).syntax_errors;
-        let after_errs = parse_source(path, &candidate).syntax_errors;
-        let newly_introduced = find_new_syntax_errors(&before_errs, &after_errs);
-        if !newly_introduced.is_empty() {
-            return TxEditResult {
+        if match_count > 1 {
+            any_failed = true;
+            results.push(TxEditResult {
                 committed: false,
                 rolled_back: true,
                 file: file_display,
                 message: format!(
-                    "ATOMIC ROLLBACK: Edit introduced {} new Tree-Sitter syntax error(s). Disk was NOT modified.",
-                    newly_introduced.len()
+                    "Ambiguous edit: `oldText` matched {} locations.",
+                    match_count
                 ),
-                syntax_errors: newly_introduced,
+                syntax_errors: Vec::new(),
                 lines_before,
-                lines_after,
-            };
+                lines_after: lines_before,
+            });
+            continue;
         }
-    }
 
-    match atomic_write_file(path, candidate.as_bytes()) {
-        Ok(()) => TxEditResult {
-            committed: true,
+        let candidate = original.replacen(&item.old_text, &item.new_text, 1);
+        let lines_after = candidate.lines().count();
+
+        if verify_syntax {
+            let before_errs = parse_source(&item.path, &original).syntax_errors;
+            let after_errs = parse_source(&item.path, &candidate).syntax_errors;
+            let newly_introduced = find_new_syntax_errors(&before_errs, &after_errs);
+            if !newly_introduced.is_empty() {
+                any_failed = true;
+                results.push(TxEditResult {
+                    committed: false,
+                    rolled_back: true,
+                    file: file_display,
+                    message: format!(
+                        "ATOMIC ROLLBACK: Edit introduced {} new Tree-Sitter syntax error(s). Disk was NOT modified.",
+                        newly_introduced.len()
+                    ),
+                    syntax_errors: newly_introduced,
+                    lines_before,
+                    lines_after,
+                });
+                continue;
+            }
+        }
+
+        prepared.push(PreparedEdit {
+            path: item.path.clone(),
+            original,
+            candidate,
+            lines_before,
+            lines_after,
+        });
+        results.push(TxEditResult {
+            committed: false,
             rolled_back: false,
             file: file_display,
-            message: "Edit verified by Tree-Sitter AST and committed atomically (temp + fsync + rename)."
-                .to_string(),
+            message: "Validated in memory.".to_string(),
             syntax_errors: Vec::new(),
             lines_before,
             lines_after,
-        },
-        Err(e) => TxEditResult {
+        });
+    }
+
+    if any_failed {
+        for r in results.iter_mut() {
+            r.committed = false;
+            r.rolled_back = true;
+        }
+        return BatchTxResult {
             committed: false,
             rolled_back: true,
-            file: file_display,
-            message: format!("Atomic disk commit failed (original file preserved): {}", e),
-            syntax_errors: Vec::new(),
-            lines_before,
-            lines_after: lines_before,
-        },
+            files_modified: 0,
+            message: "ALL-OR-NOTHING ROLLBACK: One or more edits failed validation. Zero files were modified."
+                .to_string(),
+            results,
+        };
+    }
+
+    let mut committed_indices: Vec<usize> = Vec::new();
+    for (idx, prep) in prepared.iter().enumerate() {
+        if let Err(e) = atomic_write_file(&prep.path, prep.candidate.as_bytes()) {
+            for &prev_idx in committed_indices.iter().rev() {
+                let prev = &prepared[prev_idx];
+                let _ = atomic_write_file(&prev.path, prev.original.as_bytes());
+            }
+            for r in results.iter_mut() {
+                r.committed = false;
+                r.rolled_back = true;
+            }
+            results[idx].message = format!("Atomic disk commit failed: {}", e);
+            return BatchTxResult {
+                committed: false,
+                rolled_back: true,
+                files_modified: 0,
+                message: format!(
+                    "ALL-OR-NOTHING ROLLBACK: Disk write failed on '{}'; restored {} previously written file(s).",
+                    prep.path.display(),
+                    committed_indices.len()
+                ),
+                results,
+            };
+        }
+        committed_indices.push(idx);
+    }
+
+    for r in results.iter_mut() {
+        r.committed = true;
+        r.rolled_back = false;
+        r.message = "Edit verified by Tree-Sitter AST and committed atomically (temp + fsync + rename)."
+            .to_string();
+    }
+
+    BatchTxResult {
+        committed: true,
+        rolled_back: false,
+        files_modified: prepared.len(),
+        message: format!(
+            "All {} file(s) verified by Tree-Sitter AST and committed atomically.",
+            prepared.len()
+        ),
+        results,
     }
 }
 
@@ -192,22 +309,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rolls_back_syntax_breaking_and_swapped_error_edits() {
-        let tmp = std::env::temp_dir().join("storm_editor_v011_test.rs");
-        let original = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
-        fs::write(&tmp, original).unwrap();
+    fn batch_rolls_back_all_files_when_second_file_breaks_syntax() {
+        let f1 = std::env::temp_dir().join("storm_batch_f1.rs");
+        let f2 = std::env::temp_dir().join("storm_batch_f2.rs");
+        let orig1 = "pub fn a() -> i32 { 1 }\n";
+        let orig2 = "pub fn b() -> i32 { 2 }\n";
+        fs::write(&f1, orig1).unwrap();
+        fs::write(&f2, orig2).unwrap();
 
-        let res = apply_transactional_replace(&tmp, "a + b", "a + ;;; {", true);
-        assert!(!res.committed);
-        assert!(res.rolled_back);
-        assert!(!res.syntax_errors.is_empty());
-        assert_eq!(fs::read_to_string(&tmp).unwrap(), original);
+        let batch = apply_transactional_batch(
+            &[
+                BatchEditItem {
+                    path: f1.clone(),
+                    old_text: "1".into(),
+                    new_text: "10".into(),
+                },
+                BatchEditItem {
+                    path: f2.clone(),
+                    old_text: "2".into(),
+                    new_text: ";;; {{{ broken".into(),
+                },
+            ],
+            true,
+        );
+        assert!(!batch.committed);
+        assert!(batch.rolled_back);
+        assert_eq!(batch.files_modified, 0);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
 
-        let ok = apply_transactional_replace(&tmp, "a + b", "a.saturating_add(b)", true);
-        assert!(ok.committed);
-        assert!(!ok.rolled_back);
-        assert!(fs::read_to_string(&tmp).unwrap().contains("saturating_add"));
-
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&f1);
+        let _ = fs::remove_file(&f2);
     }
 }

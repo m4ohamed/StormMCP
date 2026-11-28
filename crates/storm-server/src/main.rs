@@ -14,7 +14,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 use storm_ast::parse_source;
-use storm_editor::apply_transactional_replace;
+use storm_editor::{apply_transactional_batch, apply_transactional_replace, BatchEditItem};
 use storm_spectral::detect_jl_semantic_clones;
 use workspace::WorkspaceIndex;
 
@@ -45,6 +45,7 @@ fn cap_tool_result(mut result: Value) -> Value {
 fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Value {
     match name {
         "storm_workspace_map" => {
+            index.sync_incremental();
             let mut langs: BTreeMap<String, usize> = BTreeMap::new();
             let mut total_symbols = 0usize;
             let mut total_errors = 0usize;
@@ -65,6 +66,7 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
             }))
         }
         "storm_pack_context" => {
+            index.sync_incremental();
             let Some(target) = args.get("targetFile").and_then(|v| v.as_str()) else {
                 return err_text("Missing required argument: targetFile");
             };
@@ -93,6 +95,7 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
             }
         }
         "storm_find_symbol" => {
+            index.sync_incremental();
             let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
                 return err_text("Missing required argument: query");
             };
@@ -188,10 +191,52 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
             };
             let res = apply_transactional_replace(&abs, old_text, new_text, verify);
             if res.committed {
-                if let Ok(updated) = fs::read_to_string(&abs) {
-                    let parsed = parse_source(&abs, &updated);
-                    index.files.insert(rel.to_string(), (updated, parsed));
-                }
+                index.sync_incremental();
+                ok_json(&res)
+            } else {
+                json!({
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                    }]
+                })
+            }
+        }
+        "storm_edit_batch" => {
+            let Some(arr) = args.get("edits").and_then(|v| v.as_array()) else {
+                return err_text("Missing required argument: edits (array)");
+            };
+            let verify = args
+                .get("verifySyntax")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let mut items = Vec::with_capacity(arr.len());
+            for (i, entry) in arr.iter().enumerate() {
+                let Some(rel) = entry.get("filePath").and_then(|v| v.as_str()) else {
+                    return err_text(format!("Edit #{} missing filePath", i));
+                };
+                let Some(old_text) = entry.get("oldText").and_then(|v| v.as_str()) else {
+                    return err_text(format!("Edit #{} missing oldText", i));
+                };
+                let Some(new_text) = entry.get("newText").and_then(|v| v.as_str()) else {
+                    return err_text(format!("Edit #{} missing newText", i));
+                };
+                let abs = match index.resolve_safe(rel) {
+                    Ok(p) => p,
+                    Err(e) => return err_text(format!("Edit #{} rejected: {}", i, e)),
+                };
+                items.push(BatchEditItem {
+                    path: abs,
+                    old_text: old_text.to_string(),
+                    new_text: new_text.to_string(),
+                });
+            }
+
+            let res = apply_transactional_batch(&items, verify);
+            if res.committed {
+                index.sync_incremental();
                 ok_json(&res)
             } else {
                 json!({
@@ -221,7 +266,7 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
                     Err(e) => err_text(format!("Failed to read '{}': {}", rel, e)),
                 }
             } else {
-                index.refresh();
+                index.sync_incremental();
                 let mut broken = Vec::new();
                 for (rel, (_, parsed)) in &index.files {
                     if !parsed.syntax_errors.is_empty() {
@@ -239,14 +284,17 @@ fn handle_tool_call(name: &str, args: &Value, index: &mut WorkspaceIndex) -> Val
             }
         }
         "storm_spectral_audit" => {
+            index.sync_incremental();
             let graph = index.build_dependency_graph();
             ok_json(&graph.run_full_audit())
         }
         "storm_katz_risk" => {
+            index.sync_incremental();
             let graph = index.build_dependency_graph();
             ok_json(&graph.katz_centrality(100, 1e-7))
         }
         "storm_semantic_clones" => {
+            index.sync_incremental();
             let threshold = args
                 .get("threshold")
                 .and_then(|v| v.as_f64())
@@ -318,10 +366,10 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    eprintln!("[StormMCP] Indexing workspace: {}", root.display());
+    eprintln!("[StormMCP v0.2.0] Indexing workspace: {}", root.display());
     let mut index = WorkspaceIndex::new(root);
     eprintln!(
-        "[StormMCP] Ready ({} files indexed via native Tree-Sitter)",
+        "[StormMCP v0.2.0] Ready ({} files indexed via native Tree-Sitter)",
         index.files.len()
     );
 
@@ -368,7 +416,7 @@ fn main() {
                     },
                     "serverInfo": {
                         "name": "storm-mcp",
-                        "version": "0.1.1"
+                        "version": "0.2.0"
                     }
                 })),
                 error: None,
@@ -421,9 +469,11 @@ fn main() {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if uri == "storm://workspace/summary" {
+                    index.sync_incremental();
                     let summary = json!({
                         "workspaceRoot": index.root.display().to_string(),
-                        "indexedFiles": index.files.len()
+                        "indexedFiles": index.files.len(),
+                        "readErrorCount": index.read_errors.len()
                     });
                     Some(JsonRpcResponse {
                         jsonrpc: "2.0",
@@ -468,7 +518,7 @@ fn main() {
                         .and_then(|v| v.as_str())
                         .unwrap_or("src/main.rs");
                     let prompt = format!(
-                        "Safely refactor '{}' using StormMCP: (1) call storm_pack_context(targetFile='{}', budgetTokens=4000), (2) check storm_katz_risk for blast radius, (3) apply edits via storm_edit_tx (atomic Tree-Sitter rollback enabled), and (4) run storm_run_check to verify compilation.",
+                        "Safely refactor '{}' using StormMCP: (1) call storm_pack_context(targetFile='{}', budgetTokens=4000), (2) check storm_katz_risk for blast radius, (3) apply multi-file edits atomically via storm_edit_batch, and (4) run storm_run_check to verify compilation.",
                         target, target
                     );
                     Some(JsonRpcResponse {

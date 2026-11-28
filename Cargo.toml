@@ -8,18 +8,20 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["Mohamed Ahmady <m4ohamed>"]
-description = "StormMCP: Spectral Graph, Native Tree-Sitter AST, and Transactional Editing MCP Server for AI Coding Agents"
+description = "StormMCP: Spectral Graph, Native Tree-Sitter AST, and Atomic Multi-File Transactional Editing MCP Server"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tree-sitter = "0.24"
 tree-sitter-rust = "0.23"
+tree-sitter-dart = "0.2"
 tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-cpp = "0.23"
 

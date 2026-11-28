@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 use storm_ast::{parse_source, render_compact_signatures, ParsedFile, SupportedLang};
 use storm_spectral::{CodeGraph, ContextItemInput};
 
@@ -21,6 +22,7 @@ pub struct WorkspaceIndex {
     pub root: PathBuf,
     pub canonical_root: PathBuf,
     pub files: HashMap<String, (String, ParsedFile)>,
+    pub mtimes: HashMap<String, SystemTime>,
     pub read_errors: Vec<String>,
 }
 
@@ -31,6 +33,7 @@ impl WorkspaceIndex {
             root,
             canonical_root,
             files: HashMap::new(),
+            mtimes: HashMap::new(),
             read_errors: Vec::new(),
         };
         idx.refresh();
@@ -45,22 +48,50 @@ impl WorkspaceIndex {
 
     pub fn refresh(&mut self) {
         self.files.clear();
+        self.mtimes.clear();
+        self.read_errors.clear();
+        self.sync_incremental();
+    }
+
+    pub fn sync_incremental(&mut self) {
         self.read_errors.clear();
         let mut found = Vec::new();
         collect_files(&self.canonical_root, &mut found, &mut self.read_errors);
 
+        let mut active_rels: HashSet<String> = HashSet::with_capacity(found.len());
         for abs_path in found {
             let rel = self.relative_str(&abs_path);
+            active_rels.insert(rel.clone());
+
+            let mtime = fs::metadata(&abs_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+
+            let unchanged = self
+                .mtimes
+                .get(&rel)
+                .map(|prev| *prev == mtime)
+                .unwrap_or(false)
+                && self.files.contains_key(&rel);
+
+            if unchanged {
+                continue;
+            }
+
             match fs::read_to_string(&abs_path) {
                 Ok(content) => {
                     let parsed = parse_source(&abs_path, &content);
-                    self.files.insert(rel, (content, parsed));
+                    self.files.insert(rel.clone(), (content, parsed));
+                    self.mtimes.insert(rel, mtime);
                 }
                 Err(e) => {
                     self.read_errors.push(format!("{}: {}", rel, e));
                 }
             }
         }
+
+        self.files.retain(|rel, _| active_rels.contains(rel));
+        self.mtimes.retain(|rel, _| active_rels.contains(rel));
     }
 
     pub fn relative_str(&self, abs: &Path) -> String {
@@ -114,12 +145,17 @@ impl WorkspaceIndex {
     pub fn build_dependency_graph(&self) -> CodeGraph {
         let mut stem_map: HashMap<String, Vec<String>> = HashMap::new();
         for rel in self.files.keys() {
-            if let Some(stem) = Path::new(rel).file_stem().and_then(|s| s.to_str()) {
+            let p = Path::new(rel);
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 if !matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") {
                     stem_map
                         .entry(stem.to_ascii_lowercase())
                         .or_default()
                         .push(rel.clone());
+                } else if matches!(stem, "lib" | "mod" | "index" | "__init__") {
+                    if let Some(alias) = infer_container_module_name(p) {
+                        stem_map.entry(alias).or_default().push(rel.clone());
+                    }
                 }
             }
         }
@@ -162,6 +198,22 @@ impl WorkspaceIndex {
     }
 }
 
+fn infer_container_module_name(rel_path: &Path) -> Option<String> {
+    let parent = rel_path.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    let target_name = if parent_name == "src" {
+        parent.parent()?.file_name()?.to_str()?
+    } else {
+        parent_name
+    };
+    let normalized = target_name.to_ascii_lowercase().replace('-', "_");
+    if normalized.len() >= 2 {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
 fn extract_import_segments(import_stmt: &str) -> Vec<String> {
     import_stmt
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -170,7 +222,19 @@ fn extract_import_segments(import_stmt: &str) -> Vec<String> {
         .filter(|s| {
             !matches!(
                 s.as_str(),
-                "use" | "mod" | "pub" | "crate" | "super" | "self" | "import" | "from" | "as" | "include"
+                "use"
+                    | "mod"
+                    | "pub"
+                    | "crate"
+                    | "super"
+                    | "self"
+                    | "import"
+                    | "from"
+                    | "as"
+                    | "include"
+                    | "package"
+                    | "dart"
+                    | "export"
             )
         })
         .collect()
@@ -210,7 +274,7 @@ mod tests {
 
     #[test]
     fn blocks_absolute_path_outside_workspace() {
-        let tmp = std::env::temp_dir().join("storm_ws_security_test");
+        let tmp = std::env::temp_dir().join("storm_ws_security_test_v020");
         let _ = fs::create_dir_all(&tmp);
         let idx = WorkspaceIndex::new(tmp.clone());
 
@@ -219,5 +283,11 @@ mod tests {
         assert!(idx.resolve_safe("../outside.rs").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolves_workspace_crate_lib_module_names() {
+        let name = infer_container_module_name(Path::new("crates/storm-ast/src/lib.rs"));
+        assert_eq!(name.as_deref(), Some("storm_ast"));
     }
 }

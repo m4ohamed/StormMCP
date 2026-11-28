@@ -63,7 +63,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_workspace_map",
                 "annotations": ro_local,
-                "description": "Compact overview of indexed files, detected languages, symbol counts, read errors, and syntax health across the workspace.",
+                "description": "Compact overview of indexed files, detected languages (Rust, Dart, TS/TSX, JS, Python, C/C++), symbol counts, read errors, and syntax health across the workspace.",
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
@@ -99,7 +99,7 @@ pub fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Symbol name or substring to match" },
-                        "kind": { "type": "string", "description": "Optional kind filter (fn, struct, enum, trait, impl, class, interface, method, def)" }
+                        "kind": { "type": "string", "description": "Optional kind filter (fn, struct, enum, trait, impl, class, mixin, extension, interface, method, def)" }
                     },
                     "required": ["query"]
                 }
@@ -121,7 +121,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_edit_tx",
                 "annotations": write_tx,
-                "description": "Transactional AST-Verified Editor: validates unique match, compares Tree-Sitter syntax error signatures BEFORE writing, and commits atomically via temp file + fsync + rename.",
+                "description": "Transactional AST-Verified Single-File Editor: validates unique match, compares Tree-Sitter syntax error signatures BEFORE writing, and commits atomically via temp file + fsync + rename.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -131,6 +131,31 @@ pub fn tool_definitions() -> Value {
                         "verifySyntax": { "type": "boolean", "description": "Enforce Tree-Sitter AST rollback guard (default: true)" }
                     },
                     "required": ["filePath", "oldText", "newText"]
+                }
+            },
+            {
+                "name": "storm_edit_batch",
+                "annotations": write_tx,
+                "description": "All-or-Nothing Multi-File Atomic Editor: validates all edits and Tree-Sitter AST syntax across every file in memory BEFORE writing; rolls back ALL files if any single edit fails.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "edits": {
+                            "type": "array",
+                            "description": "Ordered list of atomic file edits to commit together",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "filePath": { "type": "string" },
+                                    "oldText": { "type": "string" },
+                                    "newText": { "type": "string" }
+                                },
+                                "required": ["filePath", "oldText", "newText"]
+                            }
+                        },
+                        "verifySyntax": { "type": "boolean", "description": "Enforce Tree-Sitter AST All-or-Nothing guard (default: true)" }
+                    },
+                    "required": ["edits"]
                 }
             },
             {
@@ -215,7 +240,7 @@ pub fn prompt_definitions() -> Value {
         "prompts": [
             {
                 "name": "storm_safe_refactor",
-                "description": "Pack optimal context with Personalized PageRank, check Katz blast risk, apply atomic AST edits, and verify with compiler checks.",
+                "description": "Pack optimal context with Personalized PageRank, check Katz blast risk, apply atomic multi-file AST edits, and verify with compiler checks.",
                 "arguments": [
                     { "name": "targetFile", "description": "Target file to refactor", "required": true }
                 ]
