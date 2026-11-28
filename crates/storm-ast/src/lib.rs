@@ -208,20 +208,29 @@ fn walk_node(
         });
     }
 
-    let is_import = matches!(
-        (lang, kind),
-        (SupportedLang::Rust, "use_declaration" | "mod_item")
-            | (SupportedLang::Dart, "import_or_export" | "part_directive")
-            | (
-                SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
-                "import_statement"
-            )
-            | (
-                SupportedLang::Python,
-                "import_statement" | "import_from_statement"
-            )
-            | (SupportedLang::Cpp, "preproc_include")
-    ) || is_js_dynamic_or_cjs_import(node, bytes, lang);
+    // A Rust `mod_item` refers to another file only in its declaration form (`mod foo;`).
+    // An inline module (`mod tests { ... }`) has a body: its text is not an import, and
+    // dumping it here inflates compact signatures and fabricates dependency-graph edges.
+    let is_rust_mod_decl = lang == SupportedLang::Rust
+        && kind == "mod_item"
+        && node.child_by_field_name("body").is_none();
+
+    let is_import = is_rust_mod_decl
+        || matches!(
+            (lang, kind),
+            (SupportedLang::Rust, "use_declaration")
+                | (SupportedLang::Dart, "import_or_export" | "part_directive")
+                | (
+                    SupportedLang::TypeScript | SupportedLang::Tsx | SupportedLang::JavaScript,
+                    "import_statement"
+                )
+                | (
+                    SupportedLang::Python,
+                    "import_statement" | "import_from_statement"
+                )
+                | (SupportedLang::Cpp, "preproc_include")
+        )
+        || is_js_dynamic_or_cjs_import(node, bytes, lang);
     if is_import {
         if let Ok(text) = node.utf8_text(bytes) {
             let trimmed = text.trim();
@@ -420,6 +429,15 @@ mod tests {
         assert!(p_cpp.symbols.iter().any(|s| s.name == "Vec2" && s.kind == "class"));
         assert!(p_cpp.symbols.iter().any(|s| s.name == "add" && s.kind == "fn"));
         assert!(!p_cpp.symbols.iter().any(|s| s.name == "int"));
+    }
+
+    #[test]
+    fn rust_inline_mod_is_not_an_import_but_a_declaration_is() {
+        let src = "mod decl_only;\nmod tests {\n    use super::*;\n    fn helper() {}\n}\n";
+        let parsed = parse_source(Path::new("src/lib.rs"), src);
+        assert!(parsed.imports.iter().any(|i| i.trim() == "mod decl_only;"));
+        assert!(!parsed.imports.iter().any(|i| i.contains("mod tests")));
+        assert!(!parsed.imports.iter().any(|i| i.contains("helper")));
     }
 
     #[test]

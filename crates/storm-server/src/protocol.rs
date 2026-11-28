@@ -74,7 +74,10 @@ pub fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "targetFile": { "type": "string", "description": "Workspace-relative path to the file you are about to edit or understand" },
-                        "budgetTokens": { "type": "integer", "description": "Maximum estimated token budget (default: 4000)" }
+                        "budgetTokens": { "type": "integer", "description": "Maximum estimated token budget (default: 4000)" },
+                        "seedFiles": { "type": "array", "items": { "type": "string" }, "description": "Optional extra seed files appended after targetFile" },
+                        "hopCap": { "type": "integer", "description": "If set, skip PageRank: pack seeds then at most this many direct import-edge neighbours of the seeds as signatures" },
+                        "seedFull": { "type": "string", "description": "With hopCap: 'first' (default, only first seed full, rest signatures) or 'all'" }
                     },
                     "required": ["targetFile"]
                 }

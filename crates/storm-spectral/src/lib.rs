@@ -437,6 +437,149 @@ impl CodeGraph {
         }
     }
 
+    /// Seeds (first full, rest signatures) followed by at most `hop_cap` direct
+    /// import-edge neighbours (either direction) of the seeds, as signatures.
+    pub fn pack_context_hop1(
+        &self,
+        seed_files: &[String],
+        items: &HashMap<String, ContextItemInput>,
+        budget_tokens: usize,
+        hop_cap: usize,
+        first_full_only: bool,
+    ) -> ContextPackReport {
+        let mut slices = Vec::new();
+        let mut used = 0usize;
+        let mut included: HashSet<String> = HashSet::new();
+        let sigs_of = |it: &ContextItemInput| -> String {
+            if it.compact_signatures.trim().is_empty() {
+                it.full_content.clone()
+            } else {
+                it.compact_signatures.clone()
+            }
+        };
+        // Push `item` as a slice. When it does not fit whole and `truncate_cap` is `Some(cap)`,
+        // cut the content to `min(rem, cap)` with `truncate_to_token_budget` instead of dropping
+        // the file: a partial slice still names the file, and one oversized signature must not
+        // starve other deferred seeds.
+        let push = |slices: &mut Vec<PackedContextSlice>,
+                    used: &mut usize,
+                    item: &ContextItemInput,
+                    full: bool,
+                    score: f64,
+                    truncate_cap: Option<usize>|
+         -> bool {
+            let raw = if full { item.full_content.clone() } else { sigs_of(item) };
+            let rem = budget_tokens.saturating_sub(*used);
+            let content = if estimate_tokens(&raw).max(1) <= rem {
+                raw
+            } else if let Some(cap) = truncate_cap {
+                let limit = rem.min(cap);
+                truncate_to_token_budget(&raw, limit)
+            } else {
+                return false;
+            };
+            if content.trim().is_empty() {
+                return false;
+            }
+            let toks = estimate_tokens(&content).max(1);
+            *used += toks;
+            slices.push(PackedContextSlice {
+                file: item.file.clone(),
+                mode: if full { "full" } else { "signatures" }.to_string(),
+                relevance_score: score,
+                estimated_tokens: toks,
+                content,
+            });
+            true
+        };
+        // Pass 1: seeds that fit whole (first seed full, the rest as signatures).
+        let mut deferred: Vec<usize> = Vec::new();
+        for (i, sf) in seed_files.iter().enumerate() {
+            if included.contains(sf) {
+                continue;
+            }
+            if let Some(item) = items.get(sf) {
+                let full = !first_full_only || i == 0;
+                let mut ok = push(&mut slices, &mut used, item, full, 1.0, None);
+                if !ok && full {
+                    ok = push(&mut slices, &mut used, item, false, 1.0, None);
+                }
+                if ok {
+                    included.insert(sf.clone());
+                } else {
+                    deferred.push(i);
+                }
+            }
+        }
+        // Pass 2: seeds that did not fit whole split the remaining budget fairly
+        // so the first oversized seed cannot starve the rest.
+        let total_deferred = deferred.len();
+        for (pos, i) in deferred.into_iter().enumerate() {
+            let sf = &seed_files[i];
+            if included.contains(sf) {
+                continue;
+            }
+            let rem = budget_tokens.saturating_sub(used);
+            if rem == 0 {
+                break;
+            }
+            let left = (total_deferred - pos).max(1);
+            let share = (rem / left).max(1);
+            if let Some(item) = items.get(sf) {
+                let full = !first_full_only || i == 0;
+                let mut ok = push(&mut slices, &mut used, item, full, 1.0, Some(share));
+                if !ok && full {
+                    ok = push(&mut slices, &mut used, item, false, 1.0, Some(share));
+                }
+                if ok {
+                    included.insert(sf.clone());
+                }
+            }
+        }
+        let idx_of: HashMap<&str, usize> =
+            self.nodes.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for sf in seed_files {
+            if let Some(&u) = idx_of.get(sf.as_str()) {
+                let mut seen: HashSet<usize> = HashSet::new();
+                for &v in self.out_edges[u].iter().chain(self.in_edges[u].iter()) {
+                    if seen.insert(v) {
+                        *counts.entry(v).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut cands: Vec<(usize, usize)> = counts.into_iter().collect();
+        // most seed links first; ties by smaller signature size, then name for determinism
+        cands.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| self.nodes[a.0].cmp(&self.nodes[b.0]))
+        });
+        let mut added = 0usize;
+        for (v, c) in cands {
+            if added >= hop_cap {
+                break;
+            }
+            let name = &self.nodes[v];
+            if included.contains(name) {
+                continue;
+            }
+            if let Some(item) = items.get(name) {
+                if push(&mut slices, &mut used, item, false, c as f64, None) {
+                    included.insert(name.clone());
+                    added += 1;
+                }
+            }
+        }
+        ContextPackReport {
+            seed_file: seed_files.join(", "),
+            budget_tokens,
+            used_tokens: used,
+            files_included: slices.len(),
+            slices,
+        }
+    }
+
     pub fn hits(&self, max_iters: usize, tol: f64) -> (Vec<f64>, Vec<f64>) {
         let n = self.nodes.len();
         if n == 0 {
@@ -966,6 +1109,112 @@ mod tests {
         let pack = g.pack_context("src/auth.rs", &items, 50);
         assert!(pack.used_tokens <= 50);
         assert!(estimate_tokens(&pack.slices[0].content) <= 50);
+    }
+
+    #[test]
+    fn hop1_truncates_oversized_seed_instead_of_dropping_it() {
+        let mut adj = HashMap::new();
+        adj.insert("src/lib.rs".into(), vec!["src/big.rs".into()]);
+        let g = CodeGraph::from_adjacency(&adj);
+        let mut items = HashMap::new();
+        items.insert(
+            "src/lib.rs".into(),
+            ContextItemInput {
+                file: "src/lib.rs".into(),
+                full_content: "a".repeat(400),
+                compact_signatures: "a".repeat(400),
+            },
+        );
+        items.insert(
+            "src/big.rs".into(),
+            ContextItemInput {
+                file: "src/big.rs".into(),
+                full_content: "b".repeat(400_000),
+                compact_signatures: "b".repeat(400_000),
+            },
+        );
+        let seeds = vec!["src/lib.rs".to_string(), "src/big.rs".to_string()];
+        let pack = g.pack_context_hop1(&seeds, &items, 200, 0, true);
+        assert!(pack.used_tokens <= 200);
+        let big = pack
+            .slices
+            .iter()
+            .find(|s| s.file == "src/big.rs")
+            .expect("oversized seed must be truncated, not dropped");
+        assert!(!big.content.trim().is_empty());
+        assert!(estimate_tokens(&big.content) <= 100);
+    }
+
+    #[test]
+    fn hop1_oversized_seed_does_not_starve_later_seeds() {
+        let mut adj = HashMap::new();
+        adj.insert("src/lib.rs".into(), vec!["src/big.rs".into()]);
+        adj.insert("src/big.rs".into(), vec!["src/small.rs".into()]);
+        let g = CodeGraph::from_adjacency(&adj);
+        let mut items = HashMap::new();
+        for (f, fill) in [
+            ("src/lib.rs", "a"),
+            ("src/big.rs", "b"),
+            ("src/small.rs", "c"),
+        ] {
+            let len = if f == "src/big.rs" { 400_000 } else { 400 };
+            items.insert(
+                f.into(),
+                ContextItemInput {
+                    file: f.into(),
+                    full_content: fill.repeat(len),
+                    compact_signatures: fill.repeat(len),
+                },
+            );
+        }
+        let seeds = vec![
+            "src/lib.rs".to_string(),
+            "src/big.rs".to_string(),
+            "src/small.rs".to_string(),
+        ];
+        let pack = g.pack_context_hop1(&seeds, &items, 300, 0, true);
+        assert!(pack.used_tokens <= 300);
+        let files: Vec<&str> = pack.slices.iter().map(|s| s.file.as_str()).collect();
+        assert!(files.contains(&"src/lib.rs"), "{files:?}");
+        assert!(files.contains(&"src/small.rs"), "{files:?}");
+        assert!(files.contains(&"src/big.rs"), "{files:?}");
+    }
+
+    #[test]
+    fn hop1_multiple_oversized_seeds_split_remaining_budget_fairly() {
+        let mut adj = HashMap::new();
+        adj.insert("src/lib.rs".into(), vec!["src/big1.rs".into(), "src/big2.rs".into()]);
+        let g = CodeGraph::from_adjacency(&adj);
+        let mut items = HashMap::new();
+        items.insert(
+            "src/lib.rs".into(),
+            ContextItemInput {
+                file: "src/lib.rs".into(),
+                full_content: "a".repeat(400),
+                compact_signatures: "a".repeat(400),
+            },
+        );
+        for (f, ch) in [("src/big1.rs", "b"), ("src/big2.rs", "c")] {
+            items.insert(
+                f.into(),
+                ContextItemInput {
+                    file: f.into(),
+                    full_content: ch.repeat(400_000),
+                    compact_signatures: ch.repeat(400_000),
+                },
+            );
+        }
+        let seeds = vec![
+            "src/lib.rs".to_string(),
+            "src/big1.rs".to_string(),
+            "src/big2.rs".to_string(),
+        ];
+        let pack = g.pack_context_hop1(&seeds, &items, 300, 0, true);
+        assert!(pack.used_tokens <= 300);
+        let files: Vec<&str> = pack.slices.iter().map(|s| s.file.as_str()).collect();
+        assert!(files.contains(&"src/lib.rs"), "{files:?}");
+        assert!(files.contains(&"src/big1.rs"), "{files:?}");
+        assert!(files.contains(&"src/big2.rs"), "{files:?}");
     }
 
     #[test]

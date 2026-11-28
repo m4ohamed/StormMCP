@@ -183,7 +183,22 @@ fn handle_tool_call(
 
             let graph = index.build_dependency_graph();
             let items = index.context_items();
-            let report = graph.pack_context(target, &items, budget);
+            let mut seeds: Vec<String> = vec![target.to_string()];
+            if let Some(extra) = args.get("seedFiles").and_then(|v| v.as_array()) {
+                for e in extra.iter().filter_map(|v| v.as_str()) {
+                    if !seeds.iter().any(|s| s == e) {
+                        seeds.push(e.to_string());
+                    }
+                }
+            }
+            let report = if let Some(cap) = args.get("hopCap").and_then(|v| v.as_u64()) {
+                let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
+                graph.pack_context_hop1(&seeds, &items, budget, cap as usize, first_only)
+            } else if seeds.len() > 1 {
+                graph.pack_context_multi_seed(&seeds, &items, budget)
+            } else {
+                graph.pack_context(target, &items, budget)
+            };
             ok_json(&report)
         }
         "storm_ast_symbols" => {

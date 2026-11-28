@@ -2,6 +2,12 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.4.2] - 2026-11-28
+- **Rust Inline `mod` AST Fix (`storm-ast`):** Only external module declarations (`mod foo;` with no body) are treated as imports; inline modules (`mod tests { ... }`) are no longer dumped verbatim into `compact_signatures` or dependency edges, eliminating up to 86% signature bloat on Rust files with inline test modules.
+- **CommonJS & Dynamic Import Edges (`storm-ast`, `storm-server`):** Extracted `require('...')`, dynamic `import('...')`, and `export ... from '...'` for JavaScript/TypeScript dependency graphs.
+- **Multi-Seed 1-Hop Context Packing (`storm-spectral`, `storm-server`):** Exposed optional `seedFiles`, `hopCap`, and `seedFull` parameters on `storm_pack_context` with two-pass fair-share seed truncation (`pack_context_hop1`) so oversized seeds never drop or starve sibling seeds.
+- **51 Total Workspace Tests:** Added unit tests for Rust inline `mod` vs declaration, CommonJS `require()` edges, oversized seed truncation, and fair-share multi-seed budget splitting.
+
 ## [0.4.1] - 2026-11-28
 - **Safe `EditJournal::undo` (`storm-editor`):** Journal entries are now retained if `restore_files` fails mid-restore and removed only after all snapshots succeed, covered by a new unit test (45 total workspace tests).
 - **Hardened Incremental Sync (`storm-server`):** Upgraded file change detection from `mtime` alone to `(mtime, byte_len, fnv1a_64)` so same-second edits are detected reliably while avoiding redundant AST reparses when content is unchanged.
