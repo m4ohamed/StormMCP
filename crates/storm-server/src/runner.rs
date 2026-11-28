@@ -16,15 +16,18 @@ fn kill_process_tree(child: &mut Child) {
 
     #[cfg(unix)]
     {
-        // Child was spawned as its own process-group leader (`process_group(0)`),
-        // so `-pid` targets every descendant in that group.
-        let pgid = format!("-{}", pid);
-        let _ = Command::new("kill")
-            .args(["-9", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Guard against pid == 0 (never target our own process group) and pass `--`
+        // so procps-ng / BSD `kill` always treats `-<pid>` as a negative PGID rather
+        // than an option flag.
+        if pid > 0 {
+            let pgid = format!("-{}", pid);
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     #[cfg(windows)]
