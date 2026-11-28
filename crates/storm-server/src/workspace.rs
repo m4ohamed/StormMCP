@@ -22,7 +22,7 @@ pub struct WorkspaceIndex {
     pub root: PathBuf,
     pub canonical_root: PathBuf,
     pub files: HashMap<String, (String, ParsedFile)>,
-    pub mtimes: HashMap<String, SystemTime>,
+    pub file_stamps: HashMap<String, (SystemTime, u64, u64)>,
     pub read_errors: Vec<String>,
 }
 
@@ -33,7 +33,7 @@ impl WorkspaceIndex {
             root,
             canonical_root,
             files: HashMap::new(),
-            mtimes: HashMap::new(),
+            file_stamps: HashMap::new(),
             read_errors: Vec::new(),
         };
         idx.refresh();
@@ -48,7 +48,7 @@ impl WorkspaceIndex {
 
     pub fn refresh(&mut self) {
         self.files.clear();
-        self.mtimes.clear();
+        self.file_stamps.clear();
         self.read_errors.clear();
         self.sync_incremental();
     }
@@ -63,26 +63,30 @@ impl WorkspaceIndex {
             let rel = self.relative_str(&abs_path);
             active_rels.insert(rel.clone());
 
-            let mtime = fs::metadata(&abs_path)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let (mtime, byte_len) = match fs::metadata(&abs_path) {
+                Ok(m) => (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
+                Err(_) => (SystemTime::UNIX_EPOCH, 0),
+            };
 
-            let unchanged = self
-                .mtimes
-                .get(&rel)
-                .map(|prev| *prev == mtime)
-                .unwrap_or(false)
-                && self.files.contains_key(&rel);
-
-            if unchanged {
-                continue;
+            let prev_stamp = self.file_stamps.get(&rel).copied();
+            if let Some((prev_mtime, prev_len, _)) = prev_stamp {
+                if prev_mtime == mtime && prev_len == byte_len && self.files.contains_key(&rel) {
+                    continue;
+                }
             }
 
             match fs::read_to_string(&abs_path) {
                 Ok(content) => {
+                    let content_hash = fnv1a_64(content.as_bytes());
+                    if let Some((_, _, prev_hash)) = prev_stamp {
+                        if prev_hash == content_hash && self.files.contains_key(&rel) {
+                            self.file_stamps.insert(rel, (mtime, byte_len, content_hash));
+                            continue;
+                        }
+                    }
                     let parsed = parse_source(&abs_path, &content);
                     self.files.insert(rel.clone(), (content, parsed));
-                    self.mtimes.insert(rel, mtime);
+                    self.file_stamps.insert(rel, (mtime, byte_len, content_hash));
                 }
                 Err(e) => {
                     self.read_errors.push(format!("{}: {}", rel, e));
@@ -91,7 +95,7 @@ impl WorkspaceIndex {
         }
 
         self.files.retain(|rel, _| active_rels.contains(rel));
-        self.mtimes.retain(|rel, _| active_rels.contains(rel));
+        self.file_stamps.retain(|rel, _| active_rels.contains(rel));
     }
 
     pub fn relative_str(&self, abs: &Path) -> String {
@@ -196,6 +200,15 @@ impl WorkspaceIndex {
             })
             .collect()
     }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x00000100000001b3);
+    }
+    h
 }
 
 fn infer_container_module_name(rel_path: &Path) -> Option<String> {

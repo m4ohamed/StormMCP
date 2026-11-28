@@ -1,0 +1,29 @@
+{
+  "name": "storm-mcp",
+  "version": "0.4.1",
+  "description": "Tree-Sitter AST, budget-bounded context packing, and atomic compiler-gated editing MCP server for AI coding agents",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/m4ohamed/StormMCP.git"
+  },
+  "homepage": "https://github.com/m4ohamed/StormMCP#readme",
+  "bin": {
+    "storm-mcp": "bin/storm-mcp.js"
+  },
+  "files": [
+    "bin/storm-mcp.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "tree-sitter",
+    "rust",
+    "ai-agents",
+    "claude-code",
+    "cursor"
+  ]
+}

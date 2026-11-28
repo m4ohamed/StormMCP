@@ -1,8 +1,14 @@
 [package]
 name = "storm-server"
+description = "StormMCP stdio Model Context Protocol (2025-03-26) server for AI coding agents"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "storm-mcp"
@@ -11,6 +17,6 @@ path = "src/main.rs"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-storm-ast = { path = "../storm-ast" }
-storm-spectral = { path = "../storm-spectral" }
-storm-editor = { path = "../storm-editor" }
+storm-ast = { version = "0.4.1", path = "../storm-ast" }
+storm-spectral = { version = "0.4.1", path = "../storm-spectral" }
+storm-editor = { version = "0.4.1", path = "../storm-editor" }

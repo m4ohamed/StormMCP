@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.4.1] - 2026-11-28
+- **Safe `EditJournal::undo` (`storm-editor`):** Journal entries are now retained if `restore_files` fails mid-restore and removed only after all snapshots succeed, covered by a new unit test (45 total workspace tests).
+- **Hardened Incremental Sync (`storm-server`):** Upgraded file change detection from `mtime` alone to `(mtime, byte_len, fnv1a_64)` so same-second edits are detected reliably while avoiding redundant AST reparses when content is unchanged.
+- **One-Line Distribution Readiness:** Added full `crates.io` package metadata (`description`, `repository`, `homepage`, `keywords`, `categories`, versioned internal dependencies) and a zero-dependency `npm/` (`npx storm-mcp`) launcher shim that downloads and caches the prebuilt binary from GitHub Releases.
+
 ## [0.4.0] - 2026-11-28
 - **Semantic Rollback Gate (`verify: "syntax" | "check" | "none"`):** `storm_edit_tx`, `storm_edit_symbol`, and `storm_edit_batch` now support `verify: "check"` (with auto-detected or explicit `checkPreset`: `cargo_check`, `cargo_test`, `dart_analyze`, `tsc`, `pytest`). If compilation/type-checking fails, all modified files are atomically restored to their pre-edit state and compiler diagnostics are returned to the agent.
 - **Session Edit Journal & `storm_undo` (16 MCP tools):** Every committed edit transaction records a `tx_id` (`tx-0001`, ...) and pre-edit file snapshots; `storm_undo` atomically reverts the latest transaction or a specific `txId`.

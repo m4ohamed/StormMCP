@@ -1,9 +1,15 @@
 [package]
 name = "storm-editor"
+description = "All-or-Nothing transactional AST editor and undo journal for StormMCP"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 serde.workspace = true
-storm-ast = { path = "../storm-ast" }
+storm-ast = { version = "0.4.1", path = "../storm-ast" }

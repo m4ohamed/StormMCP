@@ -87,9 +87,10 @@ impl EditJournal {
     }
 
     pub fn undo(&mut self, tx_id: Option<&str>) -> UndoResult {
-        let entry = match tx_id {
-            Some(id) => {
-                let Some(pos) = self.entries.iter().position(|e| e.tx_id == id) else {
+        let idx = match tx_id {
+            Some(id) => match self.entries.iter().position(|e| e.tx_id == id) {
+                Some(pos) => pos,
+                None => {
                     return UndoResult {
                         undone: false,
                         tx_id: id.to_string(),
@@ -97,12 +98,10 @@ impl EditJournal {
                         files_restored: 0,
                         message: format!("Transaction '{}' not found in edit journal.", id),
                     };
-                };
-                self.entries.remove(pos)
-            }
-            None => match self.entries.pop() {
-                Some(e) => e,
-                None => {
+                }
+            },
+            None => {
+                if self.entries.is_empty() {
                     return UndoResult {
                         undone: false,
                         tx_id: String::new(),
@@ -111,27 +110,37 @@ impl EditJournal {
                         message: "Edit journal is empty; nothing to undo.".to_string(),
                     };
                 }
-            },
+                self.entries.len() - 1
+            }
         };
 
-        match restore_files(&entry.snapshots) {
-            Ok(n) => UndoResult {
-                undone: true,
-                tx_id: entry.tx_id.clone(),
-                tool: entry.tool.clone(),
-                files_restored: n,
-                message: format!(
-                    "Undid transaction '{}' ({}) and restored {} file(s) atomically.",
-                    entry.tx_id, entry.tool, n
-                ),
-            },
-            Err(err) => UndoResult {
-                undone: false,
-                tx_id: entry.tx_id,
-                tool: entry.tool,
-                files_restored: 0,
-                message: format!("Undo failed while restoring files: {}", err),
-            },
+        match restore_files(&self.entries[idx].snapshots) {
+            Ok(n) => {
+                let entry = self.entries.remove(idx);
+                UndoResult {
+                    undone: true,
+                    tx_id: entry.tx_id.clone(),
+                    tool: entry.tool.clone(),
+                    files_restored: n,
+                    message: format!(
+                        "Undid transaction '{}' ({}) and restored {} file(s) atomically.",
+                        entry.tx_id, entry.tool, n
+                    ),
+                }
+            }
+            Err(err) => {
+                let entry = &self.entries[idx];
+                UndoResult {
+                    undone: false,
+                    tx_id: entry.tx_id.clone(),
+                    tool: entry.tool.clone(),
+                    files_restored: 0,
+                    message: format!(
+                        "Undo failed while restoring files (journal entry '{}' retained): {}",
+                        entry.tx_id, err
+                    ),
+                }
+            }
         }
     }
 }
@@ -603,5 +612,29 @@ mod tests {
         assert!(!empty.undone);
 
         let _ = fs::remove_file(&f);
+    }
+
+    #[test]
+    fn journal_retains_entry_when_restore_fails() {
+        let missing = std::env::temp_dir()
+            .join("storm_nonexistent_dir_v041")
+            .join("missing.rs");
+        let mut journal = EditJournal::new();
+        let tx = journal.record(
+            "storm_edit_tx",
+            vec![JournalFileSnapshot {
+                path: missing,
+                before_content: "fn x() {}\n".to_string(),
+            }],
+        );
+
+        let fail1 = journal.undo(Some(&tx));
+        assert!(!fail1.undone);
+        assert!(fail1.message.contains("retained"));
+
+        // Entry must still exist in the journal after a failed restore.
+        let fail2 = journal.undo(Some(&tx));
+        assert!(!fail2.undone);
+        assert!(!fail2.message.contains("not found"));
     }
 }

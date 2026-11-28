@@ -1,4 +1,4 @@
-# StormMCP (`v0.4.0`)
+# StormMCP (`v0.4.1`)
 
 [![CI & Release](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 
@@ -66,7 +66,7 @@ are known. Both find every related file (recall 1.00); `storm_pack_context` prev
 - `crates/storm-ast` — Native **Tree-Sitter** (`0.26`) AST parser supporting **Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, and C/C++** with exact `start_byte`/`end_byte` spans and unique symbol lookup.
 - `crates/storm-spectral` — Zero-dependency graph & matrix engine (`pack_context`, `pack_context_multi_seed`, `personalized_pagerank_multi`, `hits`, `fiedler_spectral_partition`, `katz_centrality`, `detect_jl_semantic_clones`, `shannon_coupling_entropy`).
 - `crates/storm-editor` — All-or-Nothing transactional editor (`storm_edit_tx`, `storm_edit_batch`, `storm_edit_symbol`) with Tree-Sitter error diffing, session `EditJournal` (`storm_undo`), and atomic disk commits.
-- `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **16 tools**, canonicalized symlink-safe path confinement, incremental `mtime` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` for protocol and resources/prompts, `crates/storm-server/tests/mcp_integration.rs` for edit, rollback, semantic gate, undo, batch and path-escape cases).
+- `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **16 tools**, canonicalized symlink-safe path confinement, incremental `(mtime, size, hash)` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` for protocol and resources/prompts, `crates/storm-server/tests/mcp_integration.rs` for edit, rollback, semantic gate, undo, batch and path-escape cases).
 
 ## 16 MCP Tools
 
@@ -79,24 +79,31 @@ are known. Both find every related file (recall 1.00); `storm_pack_context` prev
 
 ## Quick Setup
 
-Download the pre-built binary from [Releases (`latest`)](https://github.com/m4ohamed/StormMCP/releases/latest) or build from source:
-
-```bash
-cargo test --workspace
-cargo build --release --bin storm-mcp
-```
-
-### Claude Code / Cursor / Gemini CLI (`mcpServers`)
+**Option 1 — One-line via `npx` (auto-downloads & caches prebuilt Linux/Windows binary):**
 
 ```json
 {
   "mcpServers": {
     "storm-mcp": {
-      "command": "/path/to/storm-mcp",
-      "args": ["/path/to/your/project"]
+      "command": "npx",
+      "args": ["-y", "storm-mcp", "/path/to/your/project"]
     }
   }
 }
+```
+
+**Option 2 — Install with Cargo:**
+
+```bash
+cargo install --git https://github.com/m4ohamed/StormMCP storm-server
+```
+
+**Option 3 — Prebuilt Binary or Build from Source:**
+Download from [Releases (`latest`)](https://github.com/m4ohamed/StormMCP/releases/latest) or run:
+
+```bash
+cargo test --workspace
+cargo build --release --bin storm-mcp
 ```
 
 ## Project Docs
