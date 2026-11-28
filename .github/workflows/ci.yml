@@ -1,0 +1,50 @@
+name: StormMCP CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-build:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --verbose
+
+      - name: Run Clippy static analysis
+        run: cargo clippy --workspace --all-targets
+
+      - name: Build release binary
+        run: cargo build --release --bin storm-mcp
+
+      - name: Upload storm-mcp binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: storm-mcp-${{ matrix.os }}
+          path: |
+            target/release/storm-mcp
+            target/release/storm-mcp.exe
+          if-no-files-found: error
