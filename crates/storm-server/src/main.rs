@@ -34,7 +34,7 @@ enum VerifyMode {
 trait CommitOutcome: Serialize {
     fn is_committed(&self) -> bool;
     fn append_gate_passed(&mut self, preset: &str);
-    fn mark_semantic_rollback(&mut self, err_msg: String);
+    fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool);
     fn set_tx_id(&mut self, tx_id: String);
 }
 
@@ -47,9 +47,9 @@ impl CommitOutcome for TxEditResult {
         self.message = format!("{} Semantic gate '{}' passed.", self.message, preset);
     }
 
-    fn mark_semantic_rollback(&mut self, err_msg: String) {
+    fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool) {
         self.committed = false;
-        self.rolled_back = true;
+        self.rolled_back = fully_rolled_back;
         self.message = err_msg;
     }
 
@@ -67,10 +67,12 @@ impl CommitOutcome for BatchTxResult {
         self.message = format!("{} Semantic gate '{}' passed.", self.message, preset);
     }
 
-    fn mark_semantic_rollback(&mut self, err_msg: String) {
+    fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool) {
         self.committed = false;
-        self.rolled_back = true;
-        self.files_modified = 0;
+        self.rolled_back = fully_rolled_back;
+        if fully_rolled_back {
+            self.files_modified = 0;
+        }
         self.message = err_msg;
     }
 
@@ -101,20 +103,52 @@ fn finalize_edit_tx<T: CommitOutcome>(
     if !res.is_committed() {
         return err_json(&res);
     }
+
+    // Record pre-edit snapshots in the undo journal BEFORE running the semantic gate so that
+    // if a post-gate rollback fails partially, `tx_id` remains available for `storm_undo`.
+    let recorded_tx_id = if !snapshots.is_empty() {
+        Some(journal.record(tool_name, snapshots.clone()))
+    } else {
+        None
+    };
+
     if mode == VerifyMode::Check {
         match run_semantic_gate(&index.root, args) {
             Ok(preset) => res.append_gate_passed(&preset),
             Err(err_msg) => {
-                if !snapshots.is_empty() {
-                    let _ = restore_files(&snapshots);
+                match restore_files(&snapshots) {
+                    Ok(_) => {
+                        if let Some(ref id) = recorded_tx_id {
+                            journal.discard(id);
+                        }
+                        res.mark_semantic_rollback(err_msg, true);
+                    }
+                    Err(restore_err) => {
+                        let retained_note = match recorded_tx_id {
+                            Some(id) => {
+                                res.set_tx_id(id.clone());
+                                format!(
+                                    "Journal entry '{}' was RETAINED so you can retry recovery with storm_undo.",
+                                    id
+                                )
+                            }
+                            None => "No pre-edit snapshots were available.".to_string(),
+                        };
+                        let combined = format!(
+                            "CRITICAL PARTIAL ROLLBACK FAILURE: {}\nRestore error: {}\n{}",
+                            err_msg, restore_err, retained_note
+                        );
+                        res.mark_semantic_rollback(combined, false);
+                    }
                 }
-                res.mark_semantic_rollback(err_msg);
+                index.sync_incremental();
                 return err_json(&res);
             }
         }
     }
-    if !snapshots.is_empty() {
-        res.set_tx_id(journal.record(tool_name, snapshots));
+
+    if let Some(id) = recorded_tx_id {
+        res.set_tx_id(id);
     }
     index.sync_incremental();
     ok_json(&res)
@@ -896,5 +930,70 @@ fn main() {
                 let _ = stdout.flush();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_edit_tx_retains_journal_entry_on_partial_semantic_rollback_failure() {
+        let tmp = std::env::temp_dir().join("storm_fault_inj_finalize_v060");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        // Snapshot points to a nonexistent parent dir to force `restore_files` failure
+        // when the semantic gate fails.
+        let missing = tmp.join("removed_subdir").join("broken.rs");
+        let snapshots = vec![JournalFileSnapshot {
+            path: missing.clone(),
+            before_content: "pub fn ok() {}\n".to_string(),
+        }];
+        let res = TxEditResult {
+            committed: true,
+            rolled_back: false,
+            tx_id: None,
+            file: missing.display().to_string(),
+            message: "Committed.".to_string(),
+            syntax_errors: Vec::new(),
+            lines_before: 1,
+            lines_after: 1,
+        };
+        let args = json!({
+            "verify": "check",
+            "checkPreset": "nonexistent_preset_for_fault_injection"
+        });
+
+        let out = finalize_edit_tx(
+            "storm_edit_tx",
+            res,
+            VerifyMode::Check,
+            &args,
+            snapshots,
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(out.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let text = out["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["committed"], false);
+        assert_eq!(parsed["rolled_back"], false);
+        let retained_tx = parsed["tx_id"]
+            .as_str()
+            .expect("tx_id must be retained for storm_undo on partial rollback failure");
+        assert!(parsed["message"]
+            .as_str()
+            .unwrap()
+            .contains("CRITICAL PARTIAL ROLLBACK FAILURE"));
+
+        // Verify the journal actually retained the entry and did not drop it.
+        let retry = journal.undo(Some(retained_tx));
+        assert!(!retry.undone);
+        assert!(!retry.message.contains("not found"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

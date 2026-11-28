@@ -86,6 +86,16 @@ impl EditJournal {
         tx_id
     }
 
+    /// Removes a journal entry by `tx_id` once its rollback has fully succeeded.
+    pub fn discard(&mut self, tx_id: &str) -> bool {
+        if let Some(pos) = self.entries.iter().position(|e| e.tx_id == tx_id) {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn undo(&mut self, tx_id: Option<&str>) -> UndoResult {
         let idx = match tx_id {
             Some(id) => match self.entries.iter().position(|e| e.tx_id == id) {
@@ -145,14 +155,29 @@ impl EditJournal {
     }
 }
 
+/// Attempts to restore every snapshot in reverse order. Never aborts early on the first
+/// error so all remaining files are still recovered; returns `Err` listing every failure
+/// if any file could not be restored.
 pub fn restore_files(snapshots: &[JournalFileSnapshot]) -> Result<usize, String> {
     let mut restored = 0usize;
+    let mut failures: Vec<String> = Vec::new();
     for snap in snapshots.iter().rev() {
-        atomic_write_file(&snap.path, snap.before_content.as_bytes())
-            .map_err(|e| format!("failed to restore '{}': {}", snap.path.display(), e))?;
-        restored += 1;
+        match atomic_write_file(&snap.path, snap.before_content.as_bytes()) {
+            Ok(()) => restored += 1,
+            Err(e) => failures.push(format!("'{}': {}", snap.path.display(), e)),
+        }
     }
-    Ok(restored)
+    if failures.is_empty() {
+        Ok(restored)
+    } else {
+        Err(format!(
+            "restored {}/{} file(s); failed to restore {} file(s): {}",
+            restored,
+            snapshots.len(),
+            failures.len(),
+            failures.join("; ")
+        ))
+    }
 }
 
 fn error_multiset(issues: &[SyntaxIssue]) -> HashMap<(String, String), usize> {
@@ -391,25 +416,42 @@ pub fn apply_transactional_batch(
     let mut committed_indices: Vec<usize> = Vec::new();
     for (idx, prep) in prepared.iter().enumerate() {
         if let Err(e) = atomic_write_file(&prep.path, prep.candidate.as_bytes()) {
+            let mut restored_count = 0usize;
+            let mut restore_failures: Vec<String> = Vec::new();
             for &prev_idx in committed_indices.iter().rev() {
                 let prev = &prepared[prev_idx];
-                let _ = atomic_write_file(&prev.path, prev.original.as_bytes());
+                match atomic_write_file(&prev.path, prev.original.as_bytes()) {
+                    Ok(()) => restored_count += 1,
+                    Err(re) => restore_failures.push(format!("'{}': {}", prev.path.display(), re)),
+                }
             }
+            let fully_rolled_back = restore_failures.is_empty();
             for r in results.iter_mut() {
                 r.committed = false;
-                r.rolled_back = true;
+                r.rolled_back = fully_rolled_back;
             }
             results[idx].message = format!("Atomic disk commit failed: {}", e);
-            return BatchTxResult {
-                committed: false,
-                rolled_back: true,
-                tx_id: None,
-                files_modified: 0,
-                message: format!(
+            let message = if fully_rolled_back {
+                format!(
                     "ALL-OR-NOTHING ROLLBACK: Disk write failed on '{}'; restored {} previously written file(s).",
                     prep.path.display(),
-                    committed_indices.len()
-                ),
+                    restored_count
+                )
+            } else {
+                format!(
+                    "PARTIAL ROLLBACK FAILURE: Disk write failed on '{}'; restored {}/{} previously written file(s), failed to restore: {}",
+                    prep.path.display(),
+                    restored_count,
+                    committed_indices.len(),
+                    restore_failures.join("; ")
+                )
+            };
+            return BatchTxResult {
+                committed: false,
+                rolled_back: fully_rolled_back,
+                tx_id: None,
+                files_modified: restore_failures.len(),
+                message,
                 results,
             };
         }
@@ -580,7 +622,12 @@ mod tests {
         assert!(bad.rolled_back);
         assert_eq!(fs::read_to_string(&f).unwrap(), orig);
 
-        let ok = apply_symbol_replace(&f, "greet", "pub fn greet() -> &'static str { \"hello\" }", true);
+        let ok = apply_symbol_replace(
+            &f,
+            "greet",
+            "pub fn greet() -> &'static str { \"hello\" }",
+            true,
+        );
         assert!(ok.committed);
         assert!(fs::read_to_string(&f).unwrap().contains("hello"));
 
@@ -636,5 +683,61 @@ mod tests {
         let fail2 = journal.undo(Some(&tx));
         assert!(!fail2.undone);
         assert!(!fail2.message.contains("not found"));
+    }
+
+    #[test]
+    fn restore_files_attempts_all_snapshots_and_reports_partial_failures() {
+        let f1 = std::env::temp_dir().join("storm_fault_inj_restore_1.rs");
+        let missing = std::env::temp_dir()
+            .join("storm_fault_inj_missing_dir_v060")
+            .join("missing.rs");
+        let f3 = std::env::temp_dir().join("storm_fault_inj_restore_3.rs");
+        fs::write(&f1, "pub fn a() { /* dirty */ }\n").unwrap();
+        fs::write(&f3, "pub fn c() { /* dirty */ }\n").unwrap();
+
+        let snapshots = vec![
+            JournalFileSnapshot {
+                path: f1.clone(),
+                before_content: "pub fn a() { /* clean */ }\n".to_string(),
+            },
+            JournalFileSnapshot {
+                path: missing,
+                before_content: "pub fn b() {}\n".to_string(),
+            },
+            JournalFileSnapshot {
+                path: f3.clone(),
+                before_content: "pub fn c() { /* clean */ }\n".to_string(),
+            },
+        ];
+
+        let err = restore_files(&snapshots).expect_err("missing directory must fail restore");
+        assert!(err.contains("restored 2/3"), "unexpected err: {}", err);
+        assert!(err.contains("missing.rs"), "unexpected err: {}", err);
+        assert_eq!(
+            fs::read_to_string(&f1).unwrap(),
+            "pub fn a() { /* clean */ }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&f3).unwrap(),
+            "pub fn c() { /* clean */ }\n"
+        );
+
+        let _ = fs::remove_file(&f1);
+        let _ = fs::remove_file(&f3);
+    }
+
+    #[test]
+    fn journal_discard_removes_only_matching_transaction() {
+        let mut journal = EditJournal::new();
+        let tx1 = journal.record("storm_edit_tx", Vec::new());
+        let tx2 = journal.record("storm_edit_tx", Vec::new());
+
+        assert!(journal.discard(&tx1));
+        assert!(!journal.discard(&tx1));
+        let res = journal.undo(Some(&tx1));
+        assert!(!res.undone);
+        assert!(res.message.contains("not found"));
+
+        assert!(journal.discard(&tx2));
     }
 }

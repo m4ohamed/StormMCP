@@ -1,9 +1,45 @@
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 const MAX_STREAM_CAPTURE_BYTES: u64 = 1_048_576;
+
+/// Terminates the spawned process AND its entire child process tree so compilers
+/// (`cargo` -> `rustc`, `dotnet`, `npx tsc`) cannot keep writing to the workspace
+/// or holding stdout/stderr pipes open after a timeout.
+fn kill_process_tree(child: &mut Child) {
+    let pid = child.id();
+
+    #[cfg(unix)]
+    {
+        // Child was spawned as its own process-group leader (`process_group(0)`),
+        // so `-pid` targets every descendant in that group.
+        let pgid = format!("-{}", pid);
+        let _ = Command::new("kill")
+            .args(["-9", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 pub fn run_command_with_timeout(
     program: &str,
@@ -14,8 +50,14 @@ pub fn run_command_with_timeout(
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
 
     let mut child = cmd.spawn()?;
     let stdout_pipe = child.stdout.take();
@@ -42,13 +84,16 @@ pub fn run_command_with_timeout(
             Some(status) => break status,
             None => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     let _ = out_thread.join();
                     let _ = err_thread.join();
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        format!("Command '{}' timed out after {}s", program, timeout.as_secs()),
+                        format!(
+                            "Command '{}' timed out after {}ms (process tree terminated)",
+                            program,
+                            timeout.as_millis()
+                        ),
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -63,4 +108,29 @@ pub fn run_command_with_timeout(
         stdout,
         stderr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn kills_entire_process_tree_on_timeout_without_hanging_pipes() {
+        let start = Instant::now();
+        let res = run_command_with_timeout(
+            "sh",
+            &["-c", "sleep 30 & wait"],
+            Path::new("."),
+            Duration::from_millis(200),
+        );
+        let elapsed = start.elapsed();
+        let err = res.expect_err("command should time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "process tree kill hung for {:?}; grandchild likely survived",
+            elapsed
+        );
+    }
 }
