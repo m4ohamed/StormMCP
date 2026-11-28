@@ -445,10 +445,11 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    eprintln!("[StormMCP v0.3.0] Indexing workspace: {}", root.display());
+    eprintln!("[StormMCP v{}] Indexing workspace: {}", env!("CARGO_PKG_VERSION"), root.display());
     let mut index = WorkspaceIndex::new(root);
     eprintln!(
-        "[StormMCP v0.3.0] Ready ({} files indexed via native Tree-Sitter)",
+        "[StormMCP v{}] Ready ({} files indexed via native Tree-Sitter)",
+        env!("CARGO_PKG_VERSION"),
         index.files.len()
     );
 
@@ -495,7 +496,7 @@ fn main() {
                     },
                     "serverInfo": {
                         "name": "storm-mcp",
-                        "version": "0.3.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     }
                 })),
                 error: None,
@@ -597,8 +598,9 @@ fn main() {
                         .and_then(|v| v.as_str())
                         .unwrap_or("src/main.rs");
                     let prompt = format!(
-                        "Safely refactor '{}' using StormMCP v0.3.0: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch, and (4) run storm_run_check to verify compilation.",
-                        target
+                        "Safely refactor '{}' using StormMCP v{}: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch, and (4) run storm_run_check to verify compilation.",
+                        target,
+                        env!("CARGO_PKG_VERSION")
                     );
                     Some(JsonRpcResponse {
                         jsonrpc: "2.0",
