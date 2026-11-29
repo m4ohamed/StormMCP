@@ -1331,12 +1331,20 @@ fn main() {
     );
     let mut index = WorkspaceIndex::new(root);
     let mut journal = EditJournal::for_workspace(&index.canonical_root);
-    eprintln!(
-        "[StormMCP v{}] Ready ({} files indexed via native Tree-Sitter in {}ms)",
-        env!("CARGO_PKG_VERSION"),
-        index.files.len(),
-        index.last_index_ms
-    );
+    if let Some(wal_err) = journal.corruption_error() {
+        eprintln!(
+            "[StormMCP v{}] WAL LOCKED (writes refused until WAL is repaired): {}",
+            env!("CARGO_PKG_VERSION"),
+            wal_err
+        );
+    } else {
+        eprintln!(
+            "[StormMCP v{}] Ready ({} files indexed via native Tree-Sitter in {}ms)",
+            env!("CARGO_PKG_VERSION"),
+            index.files.len(),
+            index.last_index_ms
+        );
+    }
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
