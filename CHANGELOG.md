@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.8.0] - 2026-11-28
+- **Expanded Language Support (11 Languages Total — `storm-ast`, `storm-server`):** Added native Tree-Sitter AST parsing for **Kotlin** (`.kt`, `.kts` via `tree-sitter-kotlin-ng`), **Java** (`.java` via `tree-sitter-java`), **Go** (`.go` via `tree-sitter-go` with receiver-qualified method paths like `Server.Start`), and **HLSL / Unity Shaders** (`.hlsl`, `.hlsli`, `.cginc`, `.shader`, `.compute`, `.usf`, `.ush` via `tree-sitter-hlsl`, including embedded `HLSLPROGRAM`/`CGPROGRAM` block extraction with exact line and byte offsets for Unity ShaderLab `.shader` files).
+- **Project Manifest Intelligence (`storm_project_info` — 21 MCP Tools):** Added zero-dependency parsers for `Cargo.toml` (workspace members, crate versions, MSRV/edition, local/external deps), `.csproj` (AssemblyName, TargetFramework, PackageReference, ProjectReference, Reference), and `pubspec.yaml` (Dart/Flutter SDK constraints, dependencies, dev_dependencies, local path deps). Exposed full manifest data via `storm_project_info` and compact project summaries inside `storm_workspace_map`.
+- **Cross-Language Graph & Semantic Gate Upgrades:** Extended same-package/namespace type-reference graph edges to Java and Kotlin alongside C#/Unity, ignored `.gradle` and `vendor` directories by default, and added `go_vet`, `go_test`, `mvn_compile`, and `gradle_compile` presets with automatic `go.mod`/`pom.xml`/`build.gradle(.kts)` detection for `verify: "check"` and `storm_run_check`.
+
 ## [0.7.0] - 2026-11-28
 - **`FileState` Undo Journal (`storm-editor`):** Upgraded `JournalFileSnapshot` from string-only content to `FileState::Absent | FileState::Present { content }` so `storm_undo` and semantic rollbacks reverse edits, creations, deletions, and renames uniformly.
 - **Transactional File Operations (`storm_create_file`, `storm_delete_file`, `storm_rename_file` — 20 MCP Tools):** Added atomic, workspace-confined file creation (supporting new nested directories), deletion, and renaming with optional `verify: "check"` compiler rollback gates and full `storm_undo` support.
