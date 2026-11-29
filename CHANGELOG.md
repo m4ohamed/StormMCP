@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.4] - 2026-11-29
+- **Zero Silent WAL Failures in `undo()` and `discard()` (`storm-editor`, `storm-server`):** Upgraded `EditJournal::discard()` to return `Result<bool, String>` (restoring in-memory state if `persist()` fails) and hardened `EditJournal::undo()` so if restoring files succeeds but persisting WAL removal fails, the entry is retained in memory and `undo()` returns `undone: false` with an explicit `PARTIAL UNDO FAILURE` diagnostic instead of falsely reporting success. Updated `finalize_edit_tx` to surface WAL cleanup failures and retain `tx_id` rather than claiming a clean rollback.
+- **Explicit Unix Directory `fsync` Error Handling (`storm-editor`):** Replaced silent `let _ = dir.sync_all()` with `sync_parent_dir()`, propagating real I/O errors while gracefully tolerating `InvalidInput`/`Unsupported`/`PermissionDenied` on filesystems that do not support directory `fsync`.
+- **Multi-Point Crash Fault-Injection Tests & Durability Docs (`storm-editor`, `storm-server`, `README.md`):** Added unit tests covering `undo()`/`discard()` WAL persist failures and 4 distinct crash points across the WAL lifecycle (post-prepare before mutation, mid-batch after file 1, post-batch before commit, and partial recovery failure transitioning to `RollbackRequired`), plus a dedicated **Durability Guarantees & Limits** section in `README.md`.
+
 ## [0.9.3] - 2026-11-29
 - **Fail-Closed WAL `commit()` (`storm-editor`, `storm-server`):** Hardened `finalize_edit_tx` so if persisting `TxStatus::Committed` to disk fails, StormMCP immediately rolls back all modified workspace files via `restore_files()` and returns an explicit error (never reporting success while leaving a `Prepared` entry that a future restart would revert). `EditJournal::commit()` also rolls back in-memory state if `persist()` fails.
 - **Corrupted WAL Protection (`storm-editor`):** `EditJournal::with_storage()` no longer silently resets a corrupted or unreadable WAL file to empty. Instead, it records `corrupted_error`, preserves the corrupted WAL file untouched on disk, and fails closed on all write and undo operations until inspected or cleared.

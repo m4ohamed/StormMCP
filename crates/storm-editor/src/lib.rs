@@ -451,15 +451,20 @@ impl EditJournal {
     }
 
     /// Removes a journal entry by `tx_id` once its rollback has fully succeeded.
-    pub fn discard(&mut self, tx_id: &str) -> bool {
+    /// Fails closed (restoring the in-memory entry) if persisting the updated WAL fails.
+    pub fn discard(&mut self, tx_id: &str) -> Result<bool, String> {
+        if let Some(ref err) = self.corrupted_error {
+            return Err(err.clone());
+        }
         if let Some(pos) = self.entries.iter().position(|e| e.tx_id == tx_id) {
-            self.entries.remove(pos);
+            let removed = self.entries.remove(pos);
             if let Err(e) = self.persist() {
-                eprintln!("[StormMCP] Warning: {}", e);
+                self.entries.insert(pos, removed);
+                return Err(e);
             }
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -504,7 +509,19 @@ impl EditJournal {
             Ok(n) => {
                 let entry = self.entries.remove(idx);
                 if let Err(e) = self.persist() {
-                    eprintln!("[StormMCP] Warning: {}", e);
+                    let tx_id_str = entry.tx_id.clone();
+                    let tool_str = entry.tool.clone();
+                    self.entries.insert(idx, entry);
+                    return UndoResult {
+                        undone: false,
+                        tx_id: tx_id_str.clone(),
+                        tool: tool_str,
+                        files_restored: n,
+                        message: format!(
+                            "PARTIAL UNDO FAILURE: Restored {} file(s), but failed to persist WAL removal for '{}' ({}). Entry retained in journal.",
+                            n, tx_id_str, e
+                        ),
+                    };
                 }
                 UndoResult {
                     undone: true,
@@ -718,6 +735,27 @@ pub fn collect_missing_parent_dirs(path: &Path) -> Vec<PathBuf> {
     missing
 }
 
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> std::io::Result<()> {
+    let is_ignorable = |kind: std::io::ErrorKind| {
+        matches!(
+            kind,
+            std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::PermissionDenied
+        )
+    };
+    match fs::File::open(parent) {
+        Ok(dir) => match dir.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e) if is_ignorable(e.kind()) => Ok(()),
+            Err(e) => Err(e),
+        },
+        Err(e) if is_ignorable(e.kind()) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     let existing_mode = read_unix_mode(target);
     atomic_write_file_with_mode(target, data, existing_mode)
@@ -767,9 +805,7 @@ fn atomic_write_file_with_mode(
 
     #[cfg(unix)]
     {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        sync_parent_dir(parent)?;
     }
 
     Ok(())
@@ -1848,13 +1884,13 @@ mod tests {
         let tx1 = journal.record("storm_edit_tx", Vec::new());
         let tx2 = journal.record("storm_edit_tx", Vec::new());
 
-        assert!(journal.discard(&tx1));
-        assert!(!journal.discard(&tx1));
+        assert_eq!(journal.discard(&tx1), Ok(true));
+        assert_eq!(journal.discard(&tx1), Ok(false));
         let res = journal.undo(Some(&tx1));
         assert!(!res.undone);
         assert!(res.message.contains("not found"));
 
-        assert!(journal.discard(&tx2));
+        assert_eq!(journal.discard(&tx2), Ok(true));
     }
 
     #[test]
@@ -2182,6 +2218,136 @@ mod tests {
 
         let err = journal.commit(&tx_id);
         assert!(err.is_err(), "commit must fail when WAL cannot be persisted");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_fails_closed_and_retains_entry_when_wal_persist_fails() {
+        let dir = std::env::temp_dir().join("storm_v094_undo_persist_fail");
+        let _ = fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal_holder");
+        fs::create_dir_all(&wal_dir).unwrap();
+        let wal_path = wal_dir.join("wal.json");
+        let target = dir.join("a.rs");
+        let orig = "pub fn a() -> i32 { 1 }\n";
+        fs::write(&target, orig).unwrap();
+
+        let mut journal = EditJournal::with_storage(wal_path);
+        let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let tx_id = journal.prepare("storm_edit_tx", vec![snap]).unwrap();
+        fs::write(&target, "pub fn a() -> i32 { 42 }\n").unwrap();
+        journal.commit(&tx_id).unwrap();
+
+        // Block WAL directory so persisting undo removal fails.
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+
+        let u = journal.undo(Some(&tx_id));
+        assert!(!u.undone, "undo must not report success if WAL persist fails");
+        assert_eq!(u.files_restored, 1);
+        assert!(u.message.contains("PARTIAL UNDO FAILURE"), "{}", u.message);
+        assert_eq!(fs::read_to_string(&target).unwrap(), orig);
+
+        // Restore WAL directory and verify entry was retained and can now complete cleanly.
+        fs::remove_file(&wal_dir).unwrap();
+        fs::create_dir_all(&wal_dir).unwrap();
+        let u2 = journal.undo(Some(&tx_id));
+        assert!(u2.undone, "retained entry should undo cleanly once WAL is writable: {}", u2.message);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_fails_closed_and_retains_entry_when_wal_persist_fails() {
+        let dir = std::env::temp_dir().join("storm_v094_discard_persist_fail");
+        let _ = fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal_holder");
+        fs::create_dir_all(&wal_dir).unwrap();
+        let wal_path = wal_dir.join("wal.json");
+
+        let mut journal = EditJournal::with_storage(wal_path);
+        let tx_id = journal.prepare("storm_edit_tx", Vec::new()).unwrap();
+
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+
+        let err = journal.discard(&tx_id);
+        assert!(err.is_err(), "discard must return Err when WAL persist fails");
+
+        // Restore WAL dir and verify entry was retained in memory and can now be discarded.
+        fs::remove_file(&wal_dir).unwrap();
+        fs::create_dir_all(&wal_dir).unwrap();
+        assert_eq!(journal.discard(&tx_id), Ok(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_injection_crash_points_across_wal_lifecycle() {
+        let dir = std::env::temp_dir().join("storm_v094_fault_injection_points");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("wal.json");
+        let f1 = dir.join("f1.rs");
+        let f2 = dir.join("f2.rs");
+        let orig1 = "pub fn one() -> i32 { 1 }\n";
+        let orig2 = "pub fn two() -> i32 { 2 }\n";
+        fs::write(&f1, orig1).unwrap();
+        fs::write(&f2, orig2).unwrap();
+
+        // Point 1: Crash right after prepare() before any workspace file is touched.
+        {
+            let mut j = EditJournal::with_storage(wal_path.clone());
+            let s1 = JournalFileSnapshot::present_from_disk(f1.clone()).unwrap();
+            let _tx = j.prepare("storm_edit_tx", vec![s1]).unwrap();
+        }
+        {
+            let j = EditJournal::with_storage(wal_path.clone());
+            assert_eq!(j.last_recovery.recovered_transactions, 1);
+            assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+        }
+
+        // Point 2: Crash mid-batch after mutating f1 but before mutating f2.
+        {
+            let mut j = EditJournal::with_storage(wal_path.clone());
+            let s1 = JournalFileSnapshot::present_from_disk(f1.clone()).unwrap();
+            let s2 = JournalFileSnapshot::present_from_disk(f2.clone()).unwrap();
+            let _tx = j.prepare("storm_edit_batch", vec![s1, s2]).unwrap();
+            fs::write(&f1, "pub fn one() -> i32 { 999 }\n").unwrap();
+        }
+        {
+            let j = EditJournal::with_storage(wal_path.clone());
+            assert_eq!(j.last_recovery.recovered_transactions, 1);
+            assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+            assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
+        }
+
+        // Point 3: Crash during recovery when one target parent directory is missing ->
+        // transitions to RollbackRequired and retains the transaction for retry.
+        let nested_dir = dir.join("vanishing");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let f3 = nested_dir.join("f3.rs");
+        fs::write(&f3, "pub fn three() -> i32 { 3 }\n").unwrap();
+        {
+            let mut j = EditJournal::with_storage(wal_path.clone());
+            let s3 = JournalFileSnapshot::present_from_disk(f3.clone()).unwrap();
+            let _tx = j.prepare("storm_edit_tx", vec![s3]).unwrap();
+            fs::remove_dir_all(&nested_dir).unwrap();
+        }
+        {
+            let j = EditJournal::with_storage(wal_path.clone());
+            assert_eq!(j.last_recovery.recovered_transactions, 0);
+            assert_eq!(j.last_recovery.failed_transactions.len(), 1);
+        }
+        // Once directory exists again, next startup recovers the RollbackRequired tx cleanly.
+        fs::create_dir_all(&nested_dir).unwrap();
+        {
+            let j = EditJournal::with_storage(wal_path.clone());
+            assert_eq!(j.last_recovery.recovered_transactions, 1);
+            assert!(j.last_recovery.failed_transactions.is_empty());
+            assert_eq!(fs::read_to_string(&f3).unwrap(), "pub fn three() -> i32 { 3 }\n");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
