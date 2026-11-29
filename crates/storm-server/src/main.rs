@@ -355,6 +355,38 @@ fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn scan_file_matches<'a>(
+    rel: &'a str,
+    content: &str,
+    re: &regex::Regex,
+    context_lines: usize,
+) -> Option<(&'a str, Vec<(usize, usize, String, Option<String>)>)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut hits = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(m) = re.find(line) {
+            let snippet: String = line.trim().chars().take(240).collect();
+            let ctx = if context_lines > 0 {
+                let lo = idx.saturating_sub(context_lines);
+                let hi = (idx + context_lines + 1).min(lines.len());
+                let joined = (lo..hi)
+                    .map(|li| format!("{:4} | {}", li + 1, lines[li]))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(joined)
+            } else {
+                None
+            };
+            hits.push((idx + 1, m.start() + 1, snippet, ctx));
+        }
+    }
+    if hits.is_empty() {
+        None
+    } else {
+        Some((rel, hits))
+    }
+}
+
 fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
     index.sync_incremental();
     let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
@@ -451,39 +483,25 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             .then_with(|| a.cmp(b))
     });
 
-    let scan_file = |rel: &str| -> Option<(&str, Vec<(usize, usize, String, Option<String>)>)> {
-        let (content, _) = index.files.get(rel)?;
-        let lines: Vec<&str> = content.lines().collect();
-        let mut hits = Vec::new();
-        for (idx, line) in lines.iter().enumerate() {
-            if let Some(m) = re.find(line) {
-                let snippet: String = line.trim().chars().take(240).collect();
-                let ctx = if context_lines > 0 {
-                    let lo = idx.saturating_sub(context_lines);
-                    let hi = (idx + context_lines + 1).min(lines.len());
-                    let joined = (lo..hi)
-                        .map(|li| format!("{:4} | {}", li + 1, lines[li]))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    Some(joined)
-                } else {
-                    None
-                };
-                hits.push((idx + 1, m.start() + 1, snippet, ctx));
-            }
-        }
-        if hits.is_empty() {
-            None
-        } else {
-            Some((rel, hits))
-        }
-    };
-
     let per_file_hits: Vec<(&str, Vec<(usize, usize, String, Option<String>)>)> =
         if file_keys.len() >= 64 {
-            file_keys.par_iter().copied().filter_map(scan_file).collect()
+            file_keys
+                .par_iter()
+                .copied()
+                .filter_map(|rel| {
+                    let (content, _) = index.files.get(rel)?;
+                    scan_file_matches(rel, content, &re, context_lines)
+                })
+                .collect()
         } else {
-            file_keys.iter().copied().filter_map(scan_file).collect()
+            file_keys
+                .iter()
+                .copied()
+                .filter_map(|rel| {
+                    let (content, _) = index.files.get(rel)?;
+                    scan_file_matches(rel, content, &re, context_lines)
+                })
+                .collect()
         };
 
     let mut matches = Vec::new();
@@ -1613,6 +1631,60 @@ mod tests {
             serde_json::from_str(cargo_only["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(cargo_body["manifestCount"].as_u64(), Some(1));
         assert_eq!(cargo_body["manifests"][0]["name"].as_str(), Some("demo_app"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finalize_edit_tx_retains_tx_id_on_partial_rollback_from_rename() {
+        let tmp = std::env::temp_dir().join("storm_v091_partial_rb_rename");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        let src = tmp.join("a.rs");
+        let dst = tmp.join("b.rs");
+        fs::write(&src, "pub fn a() {}\n").unwrap();
+        fs::write(&dst, "pub fn a() {}\n").unwrap();
+
+        let snaps = vec![
+            JournalFileSnapshot::present(src.clone(), b"pub fn a() {}\n".to_vec()),
+            JournalFileSnapshot::absent(dst.clone()),
+        ];
+        let partial_res = TxEditResult {
+            committed: false,
+            rolled_back: false,
+            dry_run: false,
+            tx_id: None,
+            file: src.display().to_string(),
+            message: "PARTIAL ROLLBACK FAILURE: simulated cross-device remove failure".to_string(),
+            syntax_errors: Vec::new(),
+            lines_before: 1,
+            lines_after: 1,
+            diff: None,
+        };
+
+        let out = finalize_edit_tx(
+            "storm_rename_file",
+            partial_res,
+            VerifyMode::None,
+            &json!({}),
+            snaps,
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(out.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let body: Value =
+            serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        let tx_id = body["tx_id"]
+            .as_str()
+            .expect("partial rollback failure must retain tx_id for storm_undo");
+
+        // Running storm_undo with the retained tx_id recovers disk state cleanly.
+        let u = journal.undo(Some(tx_id));
+        assert!(u.undone, "expected retained tx_id to undo cleanly: {}", u.message);
+        assert!(src.is_file() && !dst.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
