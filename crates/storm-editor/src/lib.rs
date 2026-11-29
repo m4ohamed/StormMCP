@@ -149,6 +149,29 @@ pub struct EditJournal {
     storage_path: Option<PathBuf>,
 }
 
+fn persistent_journal_base_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("storm-mcp").join("journals");
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        if !local_app.trim().is_empty() {
+            return PathBuf::from(local_app).join("storm-mcp").join("journals");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("storm-mcp")
+                .join("journals");
+        }
+    }
+    std::env::temp_dir().join("storm-mcp-journals")
+}
+
 fn fnv1a_64_path(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -185,13 +208,13 @@ impl EditJournal {
     }
 
     /// Creates a per-workspace disk-backed journal stored outside the repository tree
-    /// (under `temp_dir/storm-mcp-journals/`) so `git status` remains clean.
+    /// (preferring a persistent user state/cache directory so journals survive OS reboots
+    /// without dirtying `git status`, falling back to `temp_dir` if unavailable).
     pub fn for_workspace(workspace_root: &Path) -> Self {
         let canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let hash = fnv1a_64_path(canon.to_string_lossy().as_bytes());
-        let path = std::env::temp_dir()
-            .join("storm-mcp-journals")
-            .join(format!("journal_{:016x}.json", hash));
+        let base_dir = persistent_journal_base_dir();
+        let path = base_dir.join(format!("journal_{:016x}.json", hash));
         Self::with_storage(path)
     }
 
@@ -201,15 +224,33 @@ impl EditJournal {
         };
         if let Some(parent) = path.parent() {
             if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
+                if let Err(e) = fs::create_dir_all(parent) {
+                    eprintln!(
+                        "[StormMCP] Warning: failed to create journal directory '{}': {}",
+                        parent.display(),
+                        e
+                    );
+                    return;
+                }
             }
         }
         let payload = PersistedJournal {
             next_seq: self.next_seq,
             entries: self.entries.clone(),
         };
-        if let Ok(bytes) = serde_json::to_vec(&payload) {
-            let _ = atomic_write_file_with_mode(path, &bytes, None);
+        match serde_json::to_vec(&payload) {
+            Ok(bytes) => {
+                if let Err(e) = atomic_write_file_with_mode(path, &bytes, None) {
+                    eprintln!(
+                        "[StormMCP] Warning: failed to persist undo journal '{}': {}",
+                        path.display(),
+                        e
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("[StormMCP] Warning: failed to serialize undo journal: {}", e);
+            }
         }
     }
 
