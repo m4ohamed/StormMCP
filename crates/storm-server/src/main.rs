@@ -20,8 +20,8 @@ use std::time::Duration;
 use storm_ast::parse_source;
 use storm_editor::{
     apply_create_file, apply_delete_file, apply_rename_file, apply_symbol_replace,
-    apply_transactional_batch, apply_transactional_replace, restore_files, BatchEditItem,
-    BatchTxResult, EditJournal, JournalFileSnapshot, TxEditResult,
+    apply_transactional_batch, apply_transactional_replace, collect_missing_parent_dirs,
+    restore_files, BatchEditItem, BatchTxResult, EditJournal, JournalFileSnapshot, TxEditResult,
 };
 use storm_spectral::{detect_jl_semantic_clones, estimate_tokens};
 use workspace::{is_test_path, WorkspaceIndex};
@@ -126,12 +126,33 @@ fn err_json<T: Serialize>(value: &T) -> Value {
     })
 }
 
+fn prepare_wal_tx(
+    tool_name: &str,
+    dry_run: bool,
+    snapshots: &[JournalFileSnapshot],
+    journal: &mut EditJournal,
+) -> Result<Option<String>, Value> {
+    if dry_run || snapshots.is_empty() {
+        return Ok(None);
+    }
+    journal
+        .prepare(tool_name, snapshots.to_vec())
+        .map(Some)
+        .map_err(|e| {
+            err_text(format!(
+                "WAL PREPARE FAILED (zero workspace files modified): {}",
+                e
+            ))
+        })
+}
+
 fn finalize_edit_tx<T: CommitOutcome>(
     tool_name: &str,
     mut res: T,
     mode: VerifyMode,
     args: &Value,
     snapshots: Vec<JournalFileSnapshot>,
+    prepared_tx_id: Option<String>,
     index: &mut WorkspaceIndex,
     journal: &mut EditJournal,
 ) -> Value {
@@ -144,20 +165,30 @@ fn finalize_edit_tx<T: CommitOutcome>(
     }
 
     if !res.is_committed() {
-        if res.is_partial_rollback() && !snapshots.is_empty() {
-            let id = journal.record(tool_name, snapshots);
-            res.set_tx_id(id);
+        if res.is_partial_rollback() {
+            if let Some(id) = prepared_tx_id {
+                let _ = journal.mark_rollback_required(&id);
+                res.set_tx_id(id);
+            } else if !snapshots.is_empty() {
+                let id = journal.record(tool_name, snapshots);
+                let _ = journal.mark_rollback_required(&id);
+                res.set_tx_id(id);
+            }
+        } else if let Some(ref id) = prepared_tx_id {
+            journal.discard(id);
         }
         return err_json(&res);
     }
 
-    // Record pre-edit snapshots in the undo journal BEFORE running the semantic gate so that
-    // if a post-gate rollback fails partially, `tx_id` remains available for `storm_undo`.
-    let recorded_tx_id = if !snapshots.is_empty() {
-        Some(journal.record(tool_name, snapshots.clone()))
-    } else {
-        None
-    };
+    // Use the WAL-prepared transaction ID (written before disk mutation), falling back to
+    // recording now only when invoked without a prior prepare (e.g. unit tests).
+    let recorded_tx_id = prepared_tx_id.or_else(|| {
+        if !snapshots.is_empty() {
+            Some(journal.record(tool_name, snapshots.clone()))
+        } else {
+            None
+        }
+    });
 
     if mode == VerifyMode::Check {
         match run_semantic_gate(&index.root, args) {
@@ -173,9 +204,10 @@ fn finalize_edit_tx<T: CommitOutcome>(
                     Err(restore_err) => {
                         let retained_note = match recorded_tx_id {
                             Some(id) => {
+                                let _ = journal.mark_rollback_required(&id);
                                 res.set_tx_id(id.clone());
                                 format!(
-                                    "Journal entry '{}' was RETAINED so you can retry recovery with storm_undo.",
+                                    "Journal entry '{}' was marked ROLLBACK_REQUIRED so startup recovery or storm_undo can retry.",
                                     id
                                 )
                             }
@@ -195,6 +227,12 @@ fn finalize_edit_tx<T: CommitOutcome>(
     }
 
     if let Some(id) = recorded_tx_id {
+        if let Err(e) = journal.commit(&id) {
+            eprintln!(
+                "[StormMCP] Warning: failed to persist WAL COMMITTED state for '{}': {}",
+                id, e
+            );
+        }
         res.set_tx_id(id);
     }
     index.sync_incremental();
@@ -768,6 +806,10 @@ fn handle_tool_call(
                 .map(|snap| vec![snap])
                 .unwrap_or_default();
 
+            let prepared_tx_id = match prepare_wal_tx("storm_edit_tx", dry_run, &snapshots, journal) {
+                Ok(id) => id,
+                Err(err_val) => return err_val,
+            };
             let res = apply_transactional_replace(
                 &abs,
                 old_text,
@@ -775,7 +817,16 @@ fn handle_tool_call(
                 mode != VerifyMode::None,
                 dry_run,
             );
-            finalize_edit_tx("storm_edit_tx", res, mode, args, snapshots, index, journal)
+            finalize_edit_tx(
+                "storm_edit_tx",
+                res,
+                mode,
+                args,
+                snapshots,
+                prepared_tx_id,
+                index,
+                journal,
+            )
         }
         "storm_edit_symbol" => {
             let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
@@ -810,6 +861,11 @@ fn handle_tool_call(
                 .map(|snap| vec![snap])
                 .unwrap_or_default();
 
+            let prepared_tx_id =
+                match prepare_wal_tx("storm_edit_symbol", dry_run, &snapshots, journal) {
+                    Ok(id) => id,
+                    Err(err_val) => return err_val,
+                };
             let res = apply_symbol_replace(
                 &abs,
                 sym_name,
@@ -825,6 +881,7 @@ fn handle_tool_call(
                 mode,
                 args,
                 snapshots,
+                prepared_tx_id,
                 index,
                 journal,
             )
@@ -852,6 +909,22 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
+            let pre_snaps = if abs.exists() {
+                JournalFileSnapshot::present_from_disk(abs.clone())
+                    .ok()
+                    .map(|s| vec![s])
+                    .unwrap_or_default()
+            } else {
+                vec![JournalFileSnapshot::absent_with_dirs(
+                    abs.clone(),
+                    collect_missing_parent_dirs(&abs),
+                )]
+            };
+            let prepared_tx_id =
+                match prepare_wal_tx("storm_create_file", dry_run, &pre_snaps, journal) {
+                    Ok(id) => id,
+                    Err(err_val) => return err_val,
+                };
             let (res, snapshots) =
                 apply_create_file(&abs, content, overwrite, mode != VerifyMode::None, dry_run);
             finalize_edit_tx(
@@ -860,6 +933,7 @@ fn handle_tool_call(
                 mode,
                 args,
                 snapshots,
+                prepared_tx_id,
                 index,
                 journal,
             )
@@ -880,6 +954,19 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
+            let pre_snaps = if abs.is_file() {
+                JournalFileSnapshot::present_from_disk(abs.clone())
+                    .ok()
+                    .map(|s| vec![s])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let prepared_tx_id =
+                match prepare_wal_tx("storm_delete_file", dry_run, &pre_snaps, journal) {
+                    Ok(id) => id,
+                    Err(err_val) => return err_val,
+                };
             let (res, snapshots) = apply_delete_file(&abs, dry_run);
             finalize_edit_tx(
                 "storm_delete_file",
@@ -887,6 +974,7 @@ fn handle_tool_call(
                 mode,
                 args,
                 snapshots,
+                prepared_tx_id,
                 index,
                 journal,
             )
@@ -918,6 +1006,27 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
+            let mut pre_snaps = Vec::new();
+            if from_abs.is_file() {
+                if let Ok(s) = JournalFileSnapshot::present_from_disk(from_abs.clone()) {
+                    pre_snaps.push(s);
+                }
+                if to_abs.exists() {
+                    if let Ok(s) = JournalFileSnapshot::present_from_disk(to_abs.clone()) {
+                        pre_snaps.push(s);
+                    }
+                } else {
+                    pre_snaps.push(JournalFileSnapshot::absent_with_dirs(
+                        to_abs.clone(),
+                        collect_missing_parent_dirs(&to_abs),
+                    ));
+                }
+            }
+            let prepared_tx_id =
+                match prepare_wal_tx("storm_rename_file", dry_run, &pre_snaps, journal) {
+                    Ok(id) => id,
+                    Err(err_val) => return err_val,
+                };
             let (res, snapshots) = apply_rename_file(&from_abs, &to_abs, overwrite, dry_run);
             finalize_edit_tx(
                 "storm_rename_file",
@@ -925,6 +1034,7 @@ fn handle_tool_call(
                 mode,
                 args,
                 snapshots,
+                prepared_tx_id,
                 index,
                 journal,
             )
@@ -1024,6 +1134,11 @@ fn handle_tool_call(
                 });
             }
 
+            let prepared_tx_id =
+                match prepare_wal_tx("storm_edit_batch", dry_run, &snapshots, journal) {
+                    Ok(id) => id,
+                    Err(err_val) => return err_val,
+                };
             let res = apply_transactional_batch(&items, mode != VerifyMode::None, dry_run);
             finalize_edit_tx(
                 "storm_edit_batch",
@@ -1031,6 +1146,7 @@ fn handle_tool_call(
                 mode,
                 args,
                 snapshots,
+                prepared_tx_id,
                 index,
                 journal,
             )
@@ -1401,6 +1517,7 @@ mod tests {
             VerifyMode::Check,
             &args,
             snapshots,
+            None,
             &mut index,
             &mut journal,
         );
@@ -1671,6 +1788,7 @@ mod tests {
             VerifyMode::None,
             &json!({}),
             snaps,
+            None,
             &mut index,
             &mut journal,
         );
