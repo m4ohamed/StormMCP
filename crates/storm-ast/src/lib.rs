@@ -12,6 +12,10 @@ pub enum SupportedLang {
     Python,
     Cpp,
     CSharp,
+    Kotlin,
+    Java,
+    Go,
+    Hlsl,
     Unknown,
 }
 
@@ -61,6 +65,16 @@ impl SupportedLang {
                 Self::Cpp
             }
             Some("cs") => Self::CSharp,
+            Some("kt") | Some("kts") => Self::Kotlin,
+            Some("java") => Self::Java,
+            Some("go") => Self::Go,
+            Some("hlsl")
+            | Some("hlsli")
+            | Some("cginc")
+            | Some("shader")
+            | Some("compute")
+            | Some("usf")
+            | Some("ush") => Self::Hlsl,
             _ => Self::Unknown,
         }
     }
@@ -75,13 +89,17 @@ impl SupportedLang {
             Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
             Self::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
             Self::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
+            Self::Kotlin => Some(tree_sitter_kotlin_ng::LANGUAGE.into()),
+            Self::Java => Some(tree_sitter_java::LANGUAGE.into()),
+            Self::Go => Some(tree_sitter_go::LANGUAGE.into()),
+            Self::Hlsl => Some(tree_sitter_hlsl::LANGUAGE_HLSL.into()),
             Self::Unknown => None,
         }
     }
 
     fn scope_separator(self) -> &'static str {
         match self {
-            Self::Rust | Self::Cpp => "::",
+            Self::Rust | Self::Cpp | Self::Hlsl => "::",
             _ => ".",
         }
     }
@@ -111,6 +129,57 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
                 snippet: err.to_string(),
             }],
         };
+    }
+
+    // Unity `.shader` (ShaderLab) files embed HLSL/CG code inside HLSLPROGRAM/CGPROGRAM
+    // blocks. Parse each embedded block with accurate line and byte offsets so outer
+    // ShaderLab directives do not produce false HLSL syntax errors.
+    if lang == SupportedLang::Hlsl
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("shader"))
+            .unwrap_or(false)
+    {
+        let blocks = extract_shaderlab_hlsl_blocks(source);
+        if !blocks.is_empty() {
+            let mut symbols = Vec::new();
+            let mut imports = Vec::new();
+            let mut syntax_errors = Vec::new();
+            for (byte_offset, line_offset, slice) in blocks {
+                if let Some(tree) = parser.parse(slice, None) {
+                    let mut scope_stack = Vec::new();
+                    let mut block_syms = Vec::new();
+                    let mut block_errs = Vec::new();
+                    walk_node(
+                        tree.root_node(),
+                        slice.as_bytes(),
+                        lang,
+                        &mut scope_stack,
+                        &mut block_syms,
+                        &mut imports,
+                        &mut block_errs,
+                    );
+                    for mut sym in block_syms {
+                        sym.start_line += line_offset;
+                        sym.end_line += line_offset;
+                        sym.start_byte += byte_offset;
+                        sym.end_byte += byte_offset;
+                        symbols.push(sym);
+                    }
+                    for mut err in block_errs {
+                        err.line += line_offset;
+                        syntax_errors.push(err);
+                    }
+                }
+            }
+            return ParsedFile {
+                language: lang,
+                symbols,
+                imports,
+                syntax_errors,
+            };
+        }
     }
 
     let Some(tree) = parser.parse(source, None) else {
@@ -144,6 +213,37 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
         imports,
         syntax_errors,
     }
+}
+
+/// Extracts `(byte_offset, zero_based_line_offset, slice)` for embedded HLSL/CG blocks
+/// inside Unity ShaderLab `.shader` files (`HLSLPROGRAM`..`ENDHLSL`, `HLSLINCLUDE`..`ENDHLSL`,
+/// `CGPROGRAM`..`ENDCG`, `CGINCLUDE`..`ENDCG`).
+fn extract_shaderlab_hlsl_blocks(source: &str) -> Vec<(usize, usize, &str)> {
+    let mut blocks = Vec::new();
+    let mut offset = 0usize;
+    let mut line_idx = 0usize;
+    let mut active_start: Option<(usize, usize, &'static str)> = None;
+
+    for raw_line in source.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        let next_offset = offset + raw_line.len();
+        if let Some((start_byte, start_line, end_marker)) = active_start {
+            if trimmed == end_marker || trimmed.starts_with(end_marker) {
+                if offset > start_byte {
+                    blocks.push((start_byte, start_line, &source[start_byte..offset]));
+                }
+                active_start = None;
+            }
+        } else if trimmed == "HLSLPROGRAM" || trimmed == "HLSLINCLUDE" {
+            active_start = Some((next_offset, line_idx + 1, "ENDHLSL"));
+        } else if trimmed == "CGPROGRAM" || trimmed == "CGINCLUDE" {
+            active_start = Some((next_offset, line_idx + 1, "ENDCG"));
+        }
+        offset = next_offset;
+        line_idx += 1;
+    }
+
+    blocks
 }
 
 pub fn find_unique_symbol(
@@ -295,10 +395,33 @@ fn scope_container_name(node: Node, bytes: &[u8], lang: SupportedLang) -> Option
             SupportedLang::Cpp,
             "namespace_definition" | "class_specifier" | "struct_specifier",
         ) => true,
+        (
+            SupportedLang::Kotlin,
+            "class_declaration" | "object_declaration" | "companion_object",
+        ) => true,
+        (
+            SupportedLang::Java,
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration",
+        ) => true,
+        (
+            SupportedLang::Hlsl,
+            "namespace_definition" | "class_specifier" | "struct_specifier" | "cbuffer_specifier",
+        ) => true,
         _ => false,
     };
     if !is_container {
         return None;
+    }
+    if lang == SupportedLang::Kotlin && kind == "companion_object" {
+        return Some(
+            extract_symbol_name(node, bytes)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Companion".to_string()),
+        );
     }
     let raw = extract_symbol_name(node, bytes)?;
     // Strip generic parameters (e.g. `MyStruct<T>` -> `MyStruct`) for clean qualified paths.
@@ -308,6 +431,32 @@ fn scope_container_name(node: Node, bytes: &[u8], lang: SupportedLang) -> Option
     } else {
         Some(cleaned.to_string())
     }
+}
+
+fn extract_go_receiver_type(node: Node, bytes: &[u8]) -> Option<String> {
+    let recv = node.child_by_field_name("receiver")?;
+    find_first_type_identifier(recv, bytes, 4)
+}
+
+fn find_first_type_identifier(node: Node, bytes: &[u8], depth: usize) -> Option<String> {
+    if node.kind() == "type_identifier" {
+        if let Ok(t) = node.utf8_text(bytes) {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if let Some(found) = find_first_type_identifier(child, bytes, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn walk_node(
@@ -366,6 +515,10 @@ fn walk_node(
                 )
                 | (SupportedLang::Cpp, "preproc_include")
                 | (SupportedLang::CSharp, "using_directive")
+                | (SupportedLang::Kotlin, "import" | "import_header")
+                | (SupportedLang::Java, "import_declaration")
+                | (SupportedLang::Go, "import_spec")
+                | (SupportedLang::Hlsl, "preproc_include")
         )
         || is_js_dynamic_or_cjs_import(node, bytes, lang);
     if is_import {
@@ -417,13 +570,42 @@ fn walk_node(
             "method_declaration" | "constructor_declaration",
         ) => Some("method"),
         (SupportedLang::CSharp, "property_declaration") => Some("property"),
+        (SupportedLang::Kotlin, "class_declaration") => Some("class"),
+        (SupportedLang::Kotlin, "object_declaration") => Some("object"),
+        (SupportedLang::Kotlin, "function_declaration") => Some("fn"),
+        (SupportedLang::Java, "class_declaration") => Some("class"),
+        (SupportedLang::Java, "interface_declaration") => Some("interface"),
+        (SupportedLang::Java, "enum_declaration") => Some("enum"),
+        (SupportedLang::Java, "record_declaration") => Some("record"),
+        (SupportedLang::Java, "annotation_type_declaration") => Some("annotation"),
+        (
+            SupportedLang::Java,
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration",
+        ) => Some("method"),
+        (SupportedLang::Go, "function_declaration") => Some("fn"),
+        (SupportedLang::Go, "method_declaration") => Some("method"),
+        (SupportedLang::Go, "type_spec") => match node.child_by_field_name("type").map(|n| n.kind()) {
+            Some("struct_type") => Some("struct"),
+            Some("interface_type") => Some("interface"),
+            _ => Some("type"),
+        },
+        (SupportedLang::Hlsl, "function_definition") => Some("fn"),
+        (SupportedLang::Hlsl, "struct_specifier" | "class_specifier") => Some("struct"),
+        (SupportedLang::Hlsl, "cbuffer_specifier") => Some("cbuffer"),
+        (SupportedLang::Hlsl, "enum_specifier") => Some("enum"),
         _ => None,
     };
 
     if let Some(skind) = symbol_kind {
         let name = extract_symbol_name(node, bytes).unwrap_or_else(|| "<anonymous>".to_string());
         let sep = lang.scope_separator();
-        let qualified_name = if scope_stack.is_empty() {
+        let qualified_name = if lang == SupportedLang::Go && kind == "method_declaration" {
+            if let Some(recv_ty) = extract_go_receiver_type(node, bytes) {
+                format!("{}{}{}", recv_ty, sep, name)
+            } else {
+                name.clone()
+            }
+        } else if scope_stack.is_empty() {
             name.clone()
         } else {
             format!("{}{}{}", scope_stack.join(sep), sep, name)
@@ -475,6 +657,11 @@ fn extract_structural_signature(node: Node, bytes: &[u8]) -> String {
                 "block"
                     | "declaration_list"
                     | "class_body"
+                    | "interface_body"
+                    | "enum_body"
+                    | "enum_class_body"
+                    | "constructor_body"
+                    | "annotation_type_body"
                     | "field_declaration_list"
                     | "enum_variant_list"
                     | "compound_statement"
@@ -536,7 +723,10 @@ fn is_js_dynamic_or_cjs_import(node: Node, bytes: &[u8], lang: SupportedLang) ->
 }
 
 fn find_first_identifier(node: Node, bytes: &[u8], depth: usize) -> Option<String> {
-    if matches!(node.kind(), "identifier" | "type_identifier") {
+    if matches!(
+        node.kind(),
+        "identifier" | "type_identifier" | "simple_identifier" | "field_identifier"
+    ) {
         if let Ok(t) = node.utf8_text(bytes) {
             let trimmed = t.trim();
             if !trimmed.is_empty() {
@@ -838,5 +1028,145 @@ namespace MyGame {
             find_symbol_resolved(Path::new("src/lib.rs"), rs, "Beta::run", None, None).unwrap();
         assert_eq!(beta_run.qualified_name, "Beta::run");
         assert!(rs[beta_run.start_byte..beta_run.end_byte].contains("{ 2 }"));
+    }
+
+    #[test]
+    fn parses_kotlin_java_go_and_unity_hlsl_shaders() {
+        // Kotlin
+        let kt = r#"
+package com.example.app
+import kotlinx.coroutines.launch
+
+class UserService {
+    fun fetchUser(id: String): String {
+        return id
+    }
+}
+
+object AppConfig {
+    fun env(): String = "prod"
+}
+"#;
+        let p_kt = parse_source(Path::new("app/src/main/kotlin/UserService.kt"), kt);
+        assert_eq!(p_kt.language, SupportedLang::Kotlin);
+        assert!(p_kt.syntax_errors.is_empty(), "{:?}", p_kt.syntax_errors);
+        assert!(p_kt.imports.iter().any(|i| i.contains("kotlinx.coroutines.launch")));
+        assert!(p_kt
+            .symbols
+            .iter()
+            .any(|s| s.name == "UserService" && s.kind == "class"));
+        assert!(p_kt
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "UserService.fetchUser" && s.kind == "fn"));
+        assert!(p_kt
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "AppConfig.env" && s.kind == "fn"));
+
+        // Java
+        let java = r#"
+package com.example.app;
+import java.util.List;
+
+public class OrderService {
+    public List<String> listOrders(int limit) {
+        return List.of();
+    }
+}
+public interface Payable {
+    void pay(int amount);
+}
+"#;
+        let p_java = parse_source(Path::new("src/main/java/OrderService.java"), java);
+        assert_eq!(p_java.language, SupportedLang::Java);
+        assert!(p_java.syntax_errors.is_empty(), "{:?}", p_java.syntax_errors);
+        assert!(p_java.imports.iter().any(|i| i.contains("java.util.List")));
+        assert!(p_java
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "OrderService.listOrders" && s.kind == "method"));
+        assert!(p_java
+            .symbols
+            .iter()
+            .any(|s| s.name == "Payable" && s.kind == "interface"));
+
+        // Go (including receiver-qualified method path)
+        let go = r#"
+package server
+
+import (
+    "context"
+    "net/http"
+)
+
+type Server struct {
+    Addr string
+}
+
+type Handler interface {
+    Serve(ctx context.Context) error
+}
+
+func NewServer(addr string) *Server {
+    return &Server{Addr: addr}
+}
+
+func (s *Server) Start() error {
+    return http.ListenAndServe(s.Addr, nil)
+}
+"#;
+        let p_go = parse_source(Path::new("pkg/server/server.go"), go);
+        assert_eq!(p_go.language, SupportedLang::Go);
+        assert!(p_go.syntax_errors.is_empty(), "{:?}", p_go.syntax_errors);
+        assert_eq!(p_go.imports.len(), 2);
+        assert!(p_go
+            .symbols
+            .iter()
+            .any(|s| s.name == "Server" && s.kind == "struct"));
+        assert!(p_go
+            .symbols
+            .iter()
+            .any(|s| s.name == "Handler" && s.kind == "interface"));
+        assert!(p_go
+            .symbols
+            .iter()
+            .any(|s| s.name == "NewServer" && s.kind == "fn"));
+        assert!(p_go
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "Server.Start" && s.kind == "method"));
+
+        // Unity ShaderLab `.shader` with embedded HLSLPROGRAM block
+        let shader = r#"Shader "Custom/SimpleLit" {
+    Properties {
+        _BaseColor ("Color", Color) = (1,1,1,1)
+    }
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            struct Attributes {
+                float4 positionOS : POSITION;
+            };
+            float4 VertMain(Attributes input) : SV_POSITION {
+                return input.positionOS;
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+        let p_sh = parse_source(Path::new("Assets/Shaders/SimpleLit.shader"), shader);
+        assert_eq!(p_sh.language, SupportedLang::Hlsl);
+        assert!(p_sh.syntax_errors.is_empty(), "{:?}", p_sh.syntax_errors);
+        assert!(p_sh.imports.iter().any(|i| i.contains("Core.hlsl")));
+        let vert = p_sh
+            .symbols
+            .iter()
+            .find(|s| s.name == "VertMain" && s.kind == "fn")
+            .unwrap();
+        assert_eq!(vert.start_line, 12);
+        assert!(shader[vert.start_byte..vert.end_byte].contains("return input.positionOS;"));
     }
 }
