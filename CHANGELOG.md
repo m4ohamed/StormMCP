@@ -2,6 +2,12 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.0] - 2026-11-29
+- **Parallel AST Indexing & Graph Construction (`rayon` — `storm-server`):** Upgraded `WorkspaceIndex::sync_incremental()` and `build_dependency_graph()` to parse changed files and compute cross-file dependency edges in parallel across CPU cores via `rayon` (`1.10`, MSRV `1.80`), with deterministic error sorting and zero-lock merging.
+- **Generation-Cached Dependency Graph (`storm-server`):** Added `WorkspaceIndex::dependency_graph()` with automatic invalidation on file additions, modifications, or removals (`indexGeneration`, `lastIndexMs`, `lastParsedFiles`, `graphCached`, `graphCacheHits` exposed in `storm_workspace_map`), eliminating redundant graph rebuilds across repeated `storm_pack_context`, `storm_git_context_pack`, `storm_spectral_audit`, and `storm_katz_risk` calls.
+- **Parallel Deterministic Code Search (`storm_search_code`):** Accelerated regex and literal searches across workspaces with 64+ files using Rayon parallel scanning while preserving deterministic path-ranked output and strict `budgetTokens`/`maxResults` caps.
+- **Multi-Ecosystem Large-Workspace Benchmark Suite (`scripts/bench_real_repos.py`):** Added a reproducible JSON-RPC stdio benchmark runner targeting Rust, Flutter/Dart, TypeScript, and C#/Unity repositories (supporting both real local checkouts via `--repos name=path` and realistic 500–5,000-file generated suites).
+
 ## [0.8.0] - 2026-11-28
 - **Expanded Language Support (11 Languages Total — `storm-ast`, `storm-server`):** Added native Tree-Sitter AST parsing for **Kotlin** (`.kt`, `.kts` via `tree-sitter-kotlin-ng`), **Java** (`.java` via `tree-sitter-java`), **Go** (`.go` via `tree-sitter-go` with receiver-qualified method paths like `Server.Start`), and **HLSL / Unity Shaders** (`.hlsl`, `.hlsli`, `.cginc`, `.shader`, `.compute`, `.usf`, `.ush` via `tree-sitter-hlsl`, including embedded `HLSLPROGRAM`/`CGPROGRAM` block extraction with exact line and byte offsets for Unity ShaderLab `.shader` files).
 - **Project Manifest Intelligence (`storm_project_info` — 21 MCP Tools):** Added zero-dependency parsers for `Cargo.toml` (workspace members, crate versions, MSRV/edition, local/external deps), `.csproj` (AssemblyName, TargetFramework, PackageReference, ProjectReference, Reference), and `pubspec.yaml` (Dart/Flutter SDK constraints, dependencies, dev_dependencies, local path deps). Exposed full manifest data via `storm_project_info` and compact project summaries inside `storm_workspace_map`.

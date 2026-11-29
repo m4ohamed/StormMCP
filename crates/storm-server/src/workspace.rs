@@ -1,8 +1,9 @@
 use ignore::WalkBuilder;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use storm_ast::{parse_source, render_compact_signatures, ParsedFile, SupportedLang};
 use storm_spectral::{CodeGraph, ContextItemInput};
 
@@ -31,7 +32,7 @@ pub(crate) const IGNORED_DIRS: &[&str] = &[
 ];
 
 /// Returns true if a workspace-relative path looks like a test file across
-/// Rust, Dart/Flutter, JS/TS, Python, C/C++, and C#/Unity conventions.
+/// Rust, Dart/Flutter, JS/TS, Python, C/C++, C#/Unity, Go, Java, and Kotlin conventions.
 pub fn is_test_path(rel: &str) -> bool {
     let normalized = rel.replace('\\', "/");
     let parts: Vec<&str> = normalized.split('/').collect();
@@ -71,6 +72,29 @@ pub struct WorkspaceIndex {
     pub files: HashMap<String, (String, ParsedFile)>,
     pub file_stamps: HashMap<String, (SystemTime, u64, u64)>,
     pub read_errors: Vec<String>,
+    pub cached_graph: Option<CodeGraph>,
+    pub index_generation: u64,
+    pub last_index_ms: u64,
+    pub last_parsed_files: usize,
+    pub graph_cache_hits: u64,
+}
+
+enum SyncJobOutcome {
+    UnchangedHash {
+        rel: String,
+        mtime: SystemTime,
+        byte_len: u64,
+        content_hash: u64,
+    },
+    Parsed {
+        rel: String,
+        mtime: SystemTime,
+        byte_len: u64,
+        content_hash: u64,
+        content: String,
+        parsed: ParsedFile,
+    },
+    Error(String),
 }
 
 impl WorkspaceIndex {
@@ -82,6 +106,11 @@ impl WorkspaceIndex {
             files: HashMap::new(),
             file_stamps: HashMap::new(),
             read_errors: Vec::new(),
+            cached_graph: None,
+            index_generation: 0,
+            last_index_ms: 0,
+            last_parsed_files: 0,
+            graph_cache_hits: 0,
         };
         idx.refresh();
         idx
@@ -97,15 +126,19 @@ impl WorkspaceIndex {
         self.files.clear();
         self.file_stamps.clear();
         self.read_errors.clear();
+        self.cached_graph = None;
         self.sync_incremental();
     }
 
-    pub fn sync_incremental(&mut self) {
+    pub fn sync_incremental(&mut self) -> bool {
+        let started = Instant::now();
         self.read_errors.clear();
         let mut found = Vec::new();
         collect_files(&self.canonical_root, &mut found, &mut self.read_errors);
 
         let mut active_rels: HashSet<String> = HashSet::with_capacity(found.len());
+        let mut jobs: Vec<(String, PathBuf, SystemTime, u64, Option<u64>)> = Vec::new();
+
         for abs_path in found {
             let rel = self.relative_str(&abs_path);
             active_rels.insert(rel.clone());
@@ -122,27 +155,84 @@ impl WorkspaceIndex {
                 }
             }
 
-            match fs::read_to_string(&abs_path) {
-                Ok(content) => {
-                    let content_hash = fnv1a_64(content.as_bytes());
-                    if let Some((_, _, prev_hash)) = prev_stamp {
-                        if prev_hash == content_hash && self.files.contains_key(&rel) {
-                            self.file_stamps.insert(rel, (mtime, byte_len, content_hash));
-                            continue;
-                        }
-                    }
-                    let parsed = parse_source(&abs_path, &content);
-                    self.files.insert(rel.clone(), (content, parsed));
+            let prev_hash = prev_stamp
+                .filter(|_| self.files.contains_key(&rel))
+                .map(|(_, _, h)| h);
+            jobs.push((rel, abs_path, mtime, byte_len, prev_hash));
+        }
+
+        let outcomes: Vec<SyncJobOutcome> = if jobs.len() >= 8 {
+            jobs.into_par_iter()
+                .map(|(rel, abs_path, mtime, byte_len, prev_hash)| {
+                    run_sync_job(rel, abs_path, mtime, byte_len, prev_hash)
+                })
+                .collect()
+        } else {
+            jobs.into_iter()
+                .map(|(rel, abs_path, mtime, byte_len, prev_hash)| {
+                    run_sync_job(rel, abs_path, mtime, byte_len, prev_hash)
+                })
+                .collect()
+        };
+
+        let mut parsed_count = 0usize;
+        let mut changed = false;
+        for outcome in outcomes {
+            match outcome {
+                SyncJobOutcome::UnchangedHash {
+                    rel,
+                    mtime,
+                    byte_len,
+                    content_hash,
+                } => {
                     self.file_stamps.insert(rel, (mtime, byte_len, content_hash));
                 }
-                Err(e) => {
-                    self.read_errors.push(format!("{}: {}", rel, e));
+                SyncJobOutcome::Parsed {
+                    rel,
+                    mtime,
+                    byte_len,
+                    content_hash,
+                    content,
+                    parsed,
+                } => {
+                    self.files.insert(rel.clone(), (content, parsed));
+                    self.file_stamps.insert(rel, (mtime, byte_len, content_hash));
+                    parsed_count += 1;
+                    changed = true;
+                }
+                SyncJobOutcome::Error(msg) => {
+                    self.read_errors.push(msg);
                 }
             }
         }
+        self.read_errors.sort();
 
+        let prev_len = self.files.len();
         self.files.retain(|rel, _| active_rels.contains(rel));
         self.file_stamps.retain(|rel, _| active_rels.contains(rel));
+        if self.files.len() != prev_len {
+            changed = true;
+        }
+
+        if changed {
+            self.cached_graph = None;
+            self.index_generation += 1;
+        }
+        self.last_parsed_files = parsed_count;
+        self.last_index_ms = started.elapsed().as_millis() as u64;
+        changed
+    }
+
+    /// Returns a cached dependency graph for the current workspace generation, building it
+    /// lazily once after any file addition, modification, or removal.
+    pub fn dependency_graph(&mut self) -> &CodeGraph {
+        if self.cached_graph.is_some() {
+            self.graph_cache_hits += 1;
+        } else {
+            let graph = self.build_dependency_graph();
+            self.cached_graph = Some(graph);
+        }
+        self.cached_graph.as_ref().unwrap()
     }
 
     pub fn relative_str(&self, abs: &Path) -> String {
@@ -247,11 +337,10 @@ impl WorkspaceIndex {
                 }
             }
         }
-        // Drop overly ambiguous C# type names declared in more than 5 files to avoid graph noise.
+        // Drop overly ambiguous type names declared in more than 5 files to avoid graph noise.
         csharp_type_map.retain(|_, files| files.len() <= 5);
 
-        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
-        for (rel, (content, parsed)) in &self.files {
+        let build_targets = |(rel, (content, parsed)): (&String, &(String, ParsedFile))| {
             let mut targets = Vec::new();
             let mut seen = HashSet::new();
             for imp in &parsed.imports {
@@ -284,8 +373,14 @@ impl WorkspaceIndex {
                 }
             }
 
-            adj.insert(rel.clone(), targets);
-        }
+            (rel.clone(), targets)
+        };
+
+        let adj: HashMap<String, Vec<String>> = if self.files.len() >= 64 {
+            self.files.par_iter().map(build_targets).collect()
+        } else {
+            self.files.iter().map(build_targets).collect()
+        };
 
         CodeGraph::from_adjacency(&adj)
     }
@@ -311,7 +406,7 @@ impl WorkspaceIndex {
     }
 }
 
-/// Yields ASCII identifiers (`len >= 3`) from C# source code while skipping
+/// Yields ASCII identifiers (`len >= 3`) from C#/Java/Kotlin source code while skipping
 /// line comments (`//`), block comments (`/* ... */`), string literals (`"..."`, `@"..."`),
 /// and character literals (`'...'`) to prevent spurious type-reference edges.
 fn scan_csharp_code_identifiers(src: &str) -> Vec<&str> {
@@ -402,6 +497,38 @@ fn scan_csharp_code_identifiers(src: &str) -> Vec<&str> {
     }
 
     idents
+}
+
+fn run_sync_job(
+    rel: String,
+    abs_path: PathBuf,
+    mtime: SystemTime,
+    byte_len: u64,
+    prev_hash: Option<u64>,
+) -> SyncJobOutcome {
+    match fs::read_to_string(&abs_path) {
+        Ok(content) => {
+            let content_hash = fnv1a_64(content.as_bytes());
+            if prev_hash == Some(content_hash) {
+                return SyncJobOutcome::UnchangedHash {
+                    rel,
+                    mtime,
+                    byte_len,
+                    content_hash,
+                };
+            }
+            let parsed = parse_source(&abs_path, &content);
+            SyncJobOutcome::Parsed {
+                rel,
+                mtime,
+                byte_len,
+                content_hash,
+                content,
+                parsed,
+            }
+        }
+        Err(e) => SyncJobOutcome::Error(format!("{}: {}", rel, e)),
+    }
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -649,5 +776,53 @@ mod tests {
         assert!(!is_test_path("src/main.rs"));
         assert!(!is_test_path("src/contest.rs"));
         assert!(!is_test_path("Assets/Scripts/PlayerController.cs"));
+    }
+
+    #[test]
+    fn parallel_indexing_caches_dependency_graph_and_invalidates_on_change() {
+        let tmp = std::env::temp_dir().join("storm_ws_parallel_cache_v090");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        for i in 0..72 {
+            let body = if i == 0 {
+                "pub fn mod_0() -> i32 { 0 }\n".to_string()
+            } else {
+                format!(
+                    "use crate::m{};\npub fn mod_{}() -> i32 {{ {} }}\n",
+                    i - 1,
+                    i,
+                    i
+                )
+            };
+            fs::write(tmp.join(format!("src/m{}.rs", i)), body).unwrap();
+        }
+
+        let mut idx = WorkspaceIndex::new(tmp.clone());
+        assert_eq!(idx.files.len(), 72);
+        assert_eq!(idx.last_parsed_files, 72);
+        assert_eq!(idx.index_generation, 1);
+        assert!(idx.cached_graph.is_none());
+
+        // First call builds and caches the graph.
+        let edge_count_1 = idx.dependency_graph().edge_count();
+        assert!(edge_count_1 >= 70);
+        assert_eq!(idx.graph_cache_hits, 0);
+
+        // Unchanged sync preserves cached graph; second call hits cache.
+        let changed = idx.sync_incremental();
+        assert!(!changed);
+        assert_eq!(idx.last_parsed_files, 0);
+        let edge_count_2 = idx.dependency_graph().edge_count();
+        assert_eq!(edge_count_1, edge_count_2);
+        assert_eq!(idx.graph_cache_hits, 1);
+
+        // Adding a file invalidates the cached graph and bumps generation.
+        fs::write(tmp.join("src/extra.rs"), "pub fn extra() -> i32 { 99 }\n").unwrap();
+        let changed_after = idx.sync_incremental();
+        assert!(changed_after);
+        assert_eq!(idx.index_generation, 2);
+        assert!(idx.cached_graph.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

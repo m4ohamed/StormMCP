@@ -1,4 +1,4 @@
-# StormMCP (`v0.8.0`)
+# StormMCP (`v0.9.0`)
 
 [![CI & Release](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 
@@ -13,11 +13,12 @@ StormMCP separates fast syntax safety from compiler/type-level verification:
 
 ## Reproducible Benchmarks & Context Eval
 
-All numbers below are reproducible on any machine via [`scripts/bench_and_eval.py`](scripts/bench_and_eval.py):
+All numbers below are reproducible on any machine via [`scripts/bench_and_eval.py`](scripts/bench_and_eval.py) and the multi-ecosystem large-workspace runner [`scripts/bench_real_repos.py`](scripts/bench_real_repos.py):
 
 ```bash
 cargo build --release --bin storm-mcp
 python3 scripts/bench_and_eval.py --binary ./target/release/storm-mcp --workspace . --runs 15 --budget 8000
+python3 scripts/bench_real_repos.py --binary ./target/release/storm-mcp --scale 500
 ```
 
 Measured on the `StormMCP` workspace itself (**10 indexed source files, 3,886 LOC**, Linux x86_64, 15 iterations per tool over live JSON-RPC `stdio`):
@@ -66,7 +67,7 @@ are known. Both find every related file (recall 1.00); `storm_pack_context` prev
 - `crates/storm-ast` — Native **Tree-Sitter** (`0.26`) AST parser supporting **Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, C/C++, C#/Unity, Kotlin, Java, Go, and HLSL/Unity Shaders** with exact `start_byte`/`end_byte` spans and unique symbol lookup.
 - `crates/storm-spectral` — Zero-dependency graph & matrix engine (`pack_context`, `pack_context_multi_seed`, `pack_context_hop1`, `personalized_pagerank_multi`, `hits`, `fiedler_spectral_partition`, `katz_centrality`, `detect_jl_semantic_clones`, `shannon_coupling_entropy`).
 - `crates/storm-editor` — All-or-Nothing transactional editor (`storm_edit_tx`, `storm_edit_batch`, `storm_edit_symbol`, `storm_create_file`, `storm_delete_file`, `storm_rename_file`) with Tree-Sitter error diffing, session `EditJournal` (`storm_undo`), and atomic disk commits.
-- `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **21 tools**, manifest intelligence (`Cargo.toml`, `.csproj`, `pubspec.yaml`), canonicalized symlink-safe path confinement, incremental `(mtime, size, hash)` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` and `crates/storm-server/tests/mcp_integration.rs`).
+- `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **21 tools**, manifest intelligence (`Cargo.toml`, `.csproj`, `pubspec.yaml`), canonicalized symlink-safe path confinement, parallel `rayon` AST indexing, generation-cached dependency graph, incremental `(mtime, size, hash)` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` and `crates/storm-server/tests/mcp_integration.rs`).
 
 ## 21 MCP Tools
 
