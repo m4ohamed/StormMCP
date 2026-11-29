@@ -39,6 +39,7 @@ trait CommitOutcome: Serialize {
     fn is_committed(&self) -> bool;
     fn is_dry_run(&self) -> bool;
     fn is_rolled_back(&self) -> bool;
+    fn is_partial_rollback(&self) -> bool;
     fn append_gate_passed(&mut self, preset: &str);
     fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool);
     fn set_tx_id(&mut self, tx_id: String);
@@ -55,6 +56,12 @@ impl CommitOutcome for TxEditResult {
 
     fn is_rolled_back(&self) -> bool {
         self.rolled_back
+    }
+
+    fn is_partial_rollback(&self) -> bool {
+        !self.committed
+            && !self.rolled_back
+            && self.message.contains("PARTIAL ROLLBACK FAILURE")
     }
 
     fn append_gate_passed(&mut self, preset: &str) {
@@ -83,6 +90,12 @@ impl CommitOutcome for BatchTxResult {
 
     fn is_rolled_back(&self) -> bool {
         self.rolled_back
+    }
+
+    fn is_partial_rollback(&self) -> bool {
+        !self.committed
+            && !self.rolled_back
+            && self.message.contains("PARTIAL ROLLBACK FAILURE")
     }
 
     fn append_gate_passed(&mut self, preset: &str) {
@@ -131,6 +144,10 @@ fn finalize_edit_tx<T: CommitOutcome>(
     }
 
     if !res.is_committed() {
+        if res.is_partial_rollback() && !snapshots.is_empty() {
+            let id = journal.record(tool_name, snapshots);
+            res.set_tx_id(id);
+        }
         return err_json(&res);
     }
 
@@ -728,9 +745,9 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let snapshots = fs::read(&abs)
+            let snapshots = JournalFileSnapshot::present_from_disk(abs.clone())
                 .ok()
-                .map(|before_bytes| vec![JournalFileSnapshot::present(abs.clone(), before_bytes)])
+                .map(|snap| vec![snap])
                 .unwrap_or_default();
 
             let res = apply_transactional_replace(
@@ -770,9 +787,9 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let snapshots = fs::read(&abs)
+            let snapshots = JournalFileSnapshot::present_from_disk(abs.clone())
                 .ok()
-                .map(|before_bytes| vec![JournalFileSnapshot::present(abs.clone(), before_bytes)])
+                .map(|snap| vec![snap])
                 .unwrap_or_default();
 
             let res = apply_symbol_replace(
@@ -979,8 +996,8 @@ fn handle_tool_call(
                     Ok(p) => p,
                     Err(e) => return err_text(format!("Edit #{} rejected: {}", i, e)),
                 };
-                if let Ok(before_bytes) = fs::read(&abs) {
-                    snapshots.push(JournalFileSnapshot::present(abs.clone(), before_bytes));
+                if let Ok(snap) = JournalFileSnapshot::present_from_disk(abs.clone()) {
+                    snapshots.push(snap);
                 }
                 items.push(BatchEditItem {
                     path: abs,
@@ -1108,6 +1125,7 @@ fn handle_tool_call(
                 return err_text(format!("Directory does not exist: '{}'", p));
             }
             index.set_root(new_root);
+            *journal = EditJournal::for_workspace(&index.canonical_root);
             ok_json(&json!({
                 "workspaceRoot": index.root.display().to_string(),
                 "indexedFiles": index.files.len()
@@ -1129,7 +1147,7 @@ fn main() {
         root.display()
     );
     let mut index = WorkspaceIndex::new(root);
-    let mut journal = EditJournal::new();
+    let mut journal = EditJournal::for_workspace(&index.canonical_root);
     eprintln!(
         "[StormMCP v{}] Ready ({} files indexed via native Tree-Sitter in {}ms)",
         env!("CARGO_PKG_VERSION"),

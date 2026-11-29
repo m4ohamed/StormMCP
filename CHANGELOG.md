@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.1] - 2026-11-29
+- **Persistent Disk-Backed `EditJournal` WAL (`storm-editor`, `storm-server`):** Upgraded `EditJournal` to persist transactions atomically to a per-workspace JSON WAL (`EditJournal::with_storage` / `EditJournal::for_workspace`, stored outside the repo under `temp_dir/storm-mcp-journals/` so `git status` stays clean) and reload automatically on restart without losing `storm_undo` history or colliding `tx_id`s.
+- **True Atomic `fs::rename` & Partial-Rollback Snapshot Retention (`storm-editor`, `storm-server`):** Upgraded `apply_rename_file` to use native OS `fs::rename` first (atomic on the same filesystem, zero dual-file crash window) with a cross-device fallback that returns full pre-edit `snapshots` on partial rollback failure so `finalize_edit_tx` retains a recoverable `tx_id` for `storm_undo`.
+- **Unix Permission Preservation & Created-Directory Cleanup (`storm-editor`, `storm-server`):** Extended `FileState::Present` and `atomic_write_file` to capture and restore Unix file permissions (`mode`, preserving `+x` on executable scripts across edits, deletes, and `storm_undo`), and tracked newly created parent directories (`created_dirs`) in `JournalFileSnapshot` so undoing `storm_create_file` or `storm_rename_file` removes empty newly created directories cleanly.
+
 ## [0.9.0] - 2026-11-29
 - **Parallel AST Indexing & Graph Construction (`rayon` — `storm-server`):** Upgraded `WorkspaceIndex::sync_incremental()` and `build_dependency_graph()` to parse changed files and compute cross-file dependency edges in parallel across CPU cores via `rayon` (`1.10`, MSRV `1.80`), with deterministic error sorting and zero-lock merging.
 - **Generation-Cached Dependency Graph (`storm-server`):** Added `WorkspaceIndex::dependency_graph()` with automatic invalidation on file additions, modifications, or removals (`indexGeneration`, `lastIndexMs`, `lastParsedFiles`, `graphCached`, `graphCacheHits` exposed in `storm_workspace_map`), eliminating redundant graph rebuilds across repeated `storm_pack_context`, `storm_git_context_pack`, `storm_spectral_audit`, and `storm_katz_risk` calls.

@@ -1,4 +1,4 @@
-# StormMCP (`v0.9.0`)
+# StormMCP (`v0.9.1`)
 
 [![CI & Release](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 
@@ -8,8 +8,8 @@
 
 StormMCP separates fast syntax safety from compiler/type-level verification:
 
-1. **Tier 1 — Sub-millisecond Tree-Sitter AST Guard (built into all edit tools):** `storm_edit_tx`, `storm_edit_batch`, and `storm_edit_symbol` parse the candidate edit in memory and compare syntax-error multisets before touching disk. Any newly introduced syntax error triggers an automatic atomic rollback (0 bytes modified). Valid edits commit via sibling temp file + `sync_all()` + `fs::rename`.
-2. **Tier 2 — Automatic Semantic Rollback Gate (`verify: "check"` & `storm_undo`):** Pass `verify: "check"` to `storm_edit_tx`, `storm_edit_symbol`, or `storm_edit_batch` to run the auto-detected compiler/type-checker (`cargo check`, `dart analyze`, `tsc`, `pytest`, `dotnet build`, `go vet`, `mvn`, `gradle`) with a bounded timeout and **automatically roll back all modified files** if compilation fails. Every committed edit also receives a `tx_id` that can be reverted atomically via `storm_undo`.
+1. **Tier 1 — Sub-millisecond Tree-Sitter AST Guard (built into all edit tools):** `storm_edit_tx`, `storm_edit_batch`, and `storm_edit_symbol` parse the candidate edit in memory and compare syntax-error multisets before touching disk. Any newly introduced syntax error triggers an automatic atomic rollback (0 bytes modified). Valid edits commit via sibling temp file + `sync_all()` + `fs::rename` while preserving Unix file permissions.
+2. **Tier 2 — Automatic Semantic Rollback Gate (`verify: "check"` & disk-backed `storm_undo`):** Pass `verify: "check"` to `storm_edit_tx`, `storm_edit_symbol`, or `storm_edit_batch` to run the auto-detected compiler/type-checker (`cargo check`, `dart analyze`, `tsc`, `pytest`, `dotnet build`, `go vet`, `mvn`, `gradle`) with a bounded timeout and **automatically roll back all modified files** if compilation fails. Every committed edit also receives a disk-persisted `tx_id` that survives restarts and can be reverted atomically via `storm_undo`.
 
 ## Reproducible Benchmarks & Context Eval
 
@@ -66,7 +66,7 @@ are known. Both find every related file (recall 1.00); `storm_pack_context` prev
 
 - `crates/storm-ast` — Native **Tree-Sitter** (`0.26`) AST parser supporting **Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, C/C++, C#/Unity, Kotlin, Java, Go, and HLSL/Unity Shaders** with exact `start_byte`/`end_byte` spans and unique symbol lookup.
 - `crates/storm-spectral` — Zero-dependency graph & matrix engine (`pack_context`, `pack_context_multi_seed`, `pack_context_hop1`, `personalized_pagerank_multi`, `hits`, `fiedler_spectral_partition`, `katz_centrality`, `detect_jl_semantic_clones`, `shannon_coupling_entropy`).
-- `crates/storm-editor` — All-or-Nothing transactional editor (`storm_edit_tx`, `storm_edit_batch`, `storm_edit_symbol`, `storm_create_file`, `storm_delete_file`, `storm_rename_file`) with Tree-Sitter error diffing, session `EditJournal` (`storm_undo`), and atomic disk commits.
+- `crates/storm-editor` — All-or-Nothing transactional editor (`storm_edit_tx`, `storm_edit_batch`, `storm_edit_symbol`, `storm_create_file`, `storm_delete_file`, `storm_rename_file`) with Tree-Sitter error diffing, disk-backed WAL `EditJournal` (`storm_undo`), Unix permission preservation, and atomic disk commits.
 - `crates/storm-server` — MCP `2025-03-26` `stdio` server exposing **21 tools**, manifest intelligence (`Cargo.toml`, `.csproj`, `pubspec.yaml`), canonicalized symlink-safe path confinement, parallel `rayon` AST indexing, generation-cached dependency graph, incremental `(mtime, size, hash)` auto-sync, bounded subprocess runner, Resources, Prompts, and end-to-end JSON-RPC integration tests (`crates/storm-server/tests/mcp_e2e.rs` and `crates/storm-server/tests/mcp_integration.rs`).
 
 ## 21 MCP Tools
