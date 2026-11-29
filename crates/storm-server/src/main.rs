@@ -174,8 +174,14 @@ fn finalize_edit_tx<T: CommitOutcome>(
                 let _ = journal.mark_rollback_required(&id);
                 res.set_tx_id(id);
             }
-        } else if let Some(ref id) = prepared_tx_id {
-            journal.discard(id);
+        } else if let Some(id) = prepared_tx_id {
+            if let Err(wal_err) = journal.discard(&id) {
+                eprintln!(
+                    "[StormMCP] Warning: failed to clear WAL entry '{}' after aborted edit: {}",
+                    id, wal_err
+                );
+                res.set_tx_id(id);
+            }
         }
         return err_json(&res);
     }
@@ -196,10 +202,19 @@ fn finalize_edit_tx<T: CommitOutcome>(
             Err(err_msg) => {
                 match restore_files(&snapshots) {
                     Ok(_) => {
-                        if let Some(ref id) = recorded_tx_id {
-                            journal.discard(id);
+                        let mut clean_rb = true;
+                        let mut final_msg = err_msg;
+                        if let Some(id) = recorded_tx_id {
+                            if let Err(wal_err) = journal.discard(&id) {
+                                clean_rb = false;
+                                res.set_tx_id(id.clone());
+                                final_msg = format!(
+                                    "{}\nWARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
+                                    final_msg, id, wal_err
+                                );
+                            }
                         }
-                        res.mark_semantic_rollback(err_msg, true);
+                        res.mark_semantic_rollback(final_msg, clean_rb);
                     }
                     Err(restore_err) => {
                         let retained_note = match recorded_tx_id {
@@ -230,14 +245,27 @@ fn finalize_edit_tx<T: CommitOutcome>(
         if let Err(commit_err) = journal.commit(&id) {
             match restore_files(&snapshots) {
                 Ok(_) => {
-                    journal.discard(&id);
-                    res.mark_semantic_rollback(
-                        format!(
-                            "WAL COMMIT FAILED (rolled back atomically): {}",
-                            commit_err
-                        ),
-                        true,
-                    );
+                    match journal.discard(&id) {
+                        Ok(_) => {
+                            res.mark_semantic_rollback(
+                                format!(
+                                    "WAL COMMIT FAILED (rolled back atomically): {}",
+                                    commit_err
+                                ),
+                                true,
+                            );
+                        }
+                        Err(wal_err) => {
+                            res.set_tx_id(id.clone());
+                            res.mark_semantic_rollback(
+                                format!(
+                                    "WAL COMMIT FAILED (files restored, but clearing WAL entry '{}' failed: {}). Inspect WAL before restarting: {}",
+                                    id, wal_err, commit_err
+                                ),
+                                false,
+                            );
+                        }
+                    }
                 }
                 Err(restore_err) => {
                     let _ = journal.mark_rollback_required(&id);
@@ -1876,11 +1904,19 @@ mod tests {
         let body: Value =
             serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["committed"], false);
-        assert_eq!(body["rolled_back"], true);
+        assert_eq!(body["rolled_back"], false);
+        assert!(
+            body["tx_id"].as_str().is_some(),
+            "tx_id must be retained when clearing WAL entry also fails"
+        );
         assert!(body["message"]
             .as_str()
             .unwrap()
             .contains("WAL COMMIT FAILED"));
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("clearing WAL entry"));
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
             orig,
