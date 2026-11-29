@@ -7,6 +7,7 @@ use protocol::{
     err_text, ok_json, prompt_definitions, resource_definitions, tool_definitions, JsonRpcRequest,
     JsonRpcResponse,
 };
+use rayon::prelude::*;
 use regex::RegexBuilder;
 use runner::run_command_with_timeout;
 use serde::Serialize;
@@ -396,9 +397,10 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
     };
 
     // Rank primary non-test files with shallower paths before deeply nested or test files.
-    let mut file_keys: Vec<&String> = index
+    let mut file_keys: Vec<&str> = index
         .files
         .keys()
+        .map(|s| s.as_str())
         .filter(|rel| {
             if exclude_tests && is_test_path(rel) {
                 return false;
@@ -432,49 +434,70 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             .then_with(|| a.cmp(b))
     });
 
+    let scan_file = |rel: &str| -> Option<(&str, Vec<(usize, usize, String, Option<String>)>)> {
+        let (content, _) = index.files.get(rel)?;
+        let lines: Vec<&str> = content.lines().collect();
+        let mut hits = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if let Some(m) = re.find(line) {
+                let snippet: String = line.trim().chars().take(240).collect();
+                let ctx = if context_lines > 0 {
+                    let lo = idx.saturating_sub(context_lines);
+                    let hi = (idx + context_lines + 1).min(lines.len());
+                    let joined = (lo..hi)
+                        .map(|li| format!("{:4} | {}", li + 1, lines[li]))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Some(joined)
+                } else {
+                    None
+                };
+                hits.push((idx + 1, m.start() + 1, snippet, ctx));
+            }
+        }
+        if hits.is_empty() {
+            None
+        } else {
+            Some((rel, hits))
+        }
+    };
+
+    let per_file_hits: Vec<(&str, Vec<(usize, usize, String, Option<String>)>)> =
+        if file_keys.len() >= 64 {
+            file_keys.par_iter().copied().filter_map(scan_file).collect()
+        } else {
+            file_keys.iter().copied().filter_map(scan_file).collect()
+        };
+
     let mut matches = Vec::new();
     let mut matched_files: HashSet<&str> = HashSet::new();
     let mut used_tokens = 0usize;
     let mut truncated = false;
 
-    'outer: for rel in file_keys {
-        let Some((content, _)) = index.files.get(rel) else {
-            continue;
-        };
-        let lines: Vec<&str> = content.lines().collect();
-        for (idx, line) in lines.iter().enumerate() {
-            if let Some(m) = re.find(line) {
-                let snippet: String = line.trim().chars().take(240).collect();
-                let mut entry = json!({
-                    "file": rel,
-                    "line": idx + 1,
-                    "column": m.start() + 1,
-                    "snippet": snippet
-                });
-                let mut entry_tokens = estimate_tokens(rel) + estimate_tokens(&snippet) + 12;
-
-                if context_lines > 0 {
-                    let lo = idx.saturating_sub(context_lines);
-                    let hi = (idx + context_lines + 1).min(lines.len());
-                    let ctx: Vec<String> = (lo..hi)
-                        .map(|li| format!("{:4} | {}", li + 1, lines[li]))
-                        .collect();
-                    let ctx_joined = ctx.join("\n");
-                    entry_tokens += estimate_tokens(&ctx_joined);
-                    entry["context"] = Value::String(ctx_joined);
-                }
-
-                if matches.len() >= max_results
-                    || (used_tokens + entry_tokens > budget_tokens && !matches.is_empty())
-                {
-                    truncated = true;
-                    break 'outer;
-                }
-
-                used_tokens += entry_tokens;
-                matched_files.insert(rel.as_str());
-                matches.push(entry);
+    'outer: for (rel, hits) in per_file_hits {
+        for (line_num, col_num, snippet, ctx_opt) in hits {
+            let mut entry = json!({
+                "file": rel,
+                "line": line_num,
+                "column": col_num,
+                "snippet": snippet
+            });
+            let mut entry_tokens = estimate_tokens(rel) + estimate_tokens(&snippet) + 12;
+            if let Some(ctx_joined) = ctx_opt {
+                entry_tokens += estimate_tokens(&ctx_joined);
+                entry["context"] = Value::String(ctx_joined);
             }
+
+            if matches.len() >= max_results
+                || (used_tokens + entry_tokens > budget_tokens && !matches.is_empty())
+            {
+                truncated = true;
+                break 'outer;
+            }
+
+            used_tokens += entry_tokens;
+            matched_files.insert(rel);
+            matches.push(entry);
         }
     }
 
@@ -521,6 +544,11 @@ fn handle_tool_call(
                 "totalAstSymbols": total_symbols,
                 "syntaxErrorCount": total_errors,
                 "readErrorCount": index.read_errors.len(),
+                "indexGeneration": index.index_generation,
+                "lastIndexMs": index.last_index_ms,
+                "lastParsedFiles": index.last_parsed_files,
+                "graphCached": index.cached_graph.is_some(),
+                "graphCacheHits": index.graph_cache_hits,
                 "languages": langs,
                 "projects": projects
             }))
@@ -560,7 +588,6 @@ fn handle_tool_call(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let graph = index.build_dependency_graph();
             let mut items = index.context_items();
             let mut seeds: Vec<String> = vec![target.to_string()];
             if let Some(extra) = args.get("seedFiles").and_then(|v| v.as_array()) {
@@ -573,6 +600,7 @@ fn handle_tool_call(
             if exclude_tests {
                 items.retain(|rel, _| seeds.iter().any(|s| s == rel) || !is_test_path(rel));
             }
+            let graph = index.dependency_graph();
             let report = if let Some(cap) = args.get("hopCap").and_then(|v| v.as_u64()) {
                 let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
                 graph.pack_context_hop1(&seeds, &items, budget, cap as usize, first_only)
@@ -914,11 +942,11 @@ fn handle_tool_call(
                     "modifiedFiles": []
                 }));
             }
-            let graph = index.build_dependency_graph();
             let mut items = index.context_items();
             if exclude_tests {
                 items.retain(|rel, _| modified.iter().any(|s| s == rel) || !is_test_path(rel));
             }
+            let graph = index.dependency_graph();
             let report = graph.pack_context_hop1(&modified, &items, budget, hop_cap, first_only);
             ok_json(&report)
         }
@@ -1019,13 +1047,13 @@ fn handle_tool_call(
         }
         "storm_spectral_audit" => {
             index.sync_incremental();
-            let graph = index.build_dependency_graph();
-            ok_json(&graph.run_full_audit())
+            let report = index.dependency_graph().run_full_audit();
+            ok_json(&report)
         }
         "storm_katz_risk" => {
             index.sync_incremental();
-            let graph = index.build_dependency_graph();
-            ok_json(&graph.katz_centrality(100, 1e-7))
+            let report = index.dependency_graph().katz_centrality(100, 1e-7);
+            ok_json(&report)
         }
         "storm_semantic_clones" => {
             index.sync_incremental();
@@ -1103,9 +1131,10 @@ fn main() {
     let mut index = WorkspaceIndex::new(root);
     let mut journal = EditJournal::new();
     eprintln!(
-        "[StormMCP v{}] Ready ({} files indexed via native Tree-Sitter)",
+        "[StormMCP v{}] Ready ({} files indexed via native Tree-Sitter in {}ms)",
         env!("CARGO_PKG_VERSION"),
-        index.files.len()
+        index.files.len(),
+        index.last_index_ms
     );
 
     let stdin = io::stdin();
