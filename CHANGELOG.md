@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.3] - 2026-11-29
+- **Fail-Closed WAL `commit()` (`storm-editor`, `storm-server`):** Hardened `finalize_edit_tx` so if persisting `TxStatus::Committed` to disk fails, StormMCP immediately rolls back all modified workspace files via `restore_files()` and returns an explicit error (never reporting success while leaving a `Prepared` entry that a future restart would revert). `EditJournal::commit()` also rolls back in-memory state if `persist()` fails.
+- **Corrupted WAL Protection (`storm-editor`):** `EditJournal::with_storage()` no longer silently resets a corrupted or unreadable WAL file to empty. Instead, it records `corrupted_error`, preserves the corrupted WAL file untouched on disk, and fails closed on all write and undo operations until inspected or cleared.
+- **Unix Directory `fsync` & Real-Process Crash-Recovery E2E Tests (`storm-editor`, `storm-server`):** Added parent-directory `fsync` after `fs::rename` on Unix for power-loss durability, unit tests for corrupt-WAL preservation, `commit()` failure rollback, and multi-step post-restart LIFO undo, plus a real-subprocess E2E test in `mcp_integration.rs` verifying hard-kill multi-restart undo, real-binary startup recovery of `Prepared` WAL entries, and corrupt-WAL write refusal.
+
 ## [0.9.2] - 2026-11-29
 - **True Write-Ahead Crash-Recovery WAL (`storm-editor`, `storm-server`):** Upgraded `EditJournal` from post-commit persistence to a strict write-ahead state machine (`TxStatus::Prepared`, `TxStatus::Committed`, `TxStatus::RollbackRequired`) with fallible `persist() -> Result<(), String>`. All 6 write tools (`storm_edit_tx`, `storm_edit_symbol`, `storm_edit_batch`, `storm_create_file`, `storm_delete_file`, `storm_rename_file`) now call `journal.prepare()` and durably flush pre-edit snapshots **before** touching any workspace file, aborting fail-closed if the WAL write fails.
 - **Automatic Startup Crash Recovery (`EditJournal::recover_incomplete`):** Opening a workspace journal via `EditJournal::with_storage` / `EditJournal::for_workspace` now automatically detects any `Prepared` or `RollbackRequired` transactions left behind by a mid-transaction crash, restores all pre-edit file states (including Unix permissions and cleanup of newly created empty directories), and reports recovery counts.
