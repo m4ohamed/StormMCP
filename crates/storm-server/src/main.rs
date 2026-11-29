@@ -1,3 +1,4 @@
+mod manifest;
 mod protocol;
 mod runner;
 mod workspace;
@@ -216,6 +217,10 @@ fn preset_command(preset: &str) -> Option<(&'static str, &'static [&'static str]
         "tsc" => Some(("npx", &["tsc", "--noEmit"])),
         "pytest" => Some(("pytest", &["-q"])),
         "dotnet_build" => Some(("dotnet", &["build", "--nologo", "-v", "q"])),
+        "go_vet" => Some(("go", &["vet", "./..."])),
+        "go_test" => Some(("go", &["test", "./..."])),
+        "mvn_compile" => Some(("mvn", &["-q", "test-compile"])),
+        "gradle_compile" => Some(("gradle", &["compileKotlin"])),
         _ => None,
     }
 }
@@ -225,12 +230,18 @@ fn detect_check_preset(root: &Path) -> Option<&'static str> {
         Some("cargo_check")
     } else if root.join("pubspec.yaml").is_file() {
         Some("dart_analyze")
+    } else if root.join("go.mod").is_file() {
+        Some("go_vet")
     } else if root.join("tsconfig.json").is_file() {
         Some("tsc")
     } else if root.join("pyproject.toml").is_file() || root.join("pytest.ini").is_file() {
         Some("pytest")
     } else if has_dotnet_project(root) {
         Some("dotnet_build")
+    } else if root.join("pom.xml").is_file() {
+        Some("mvn_compile")
+    } else if root.join("build.gradle.kts").is_file() || root.join("build.gradle").is_file() {
+        Some("gradle_compile")
     } else {
         None
     }
@@ -498,13 +509,40 @@ fn handle_tool_call(
                 total_errors += parsed.syntax_errors.len();
             }
 
+            let projects: Vec<_> = index
+                .discover_manifests()
+                .into_iter()
+                .map(|m| m.summary())
+                .collect();
+
             ok_json(&json!({
                 "workspaceRoot": index.root.display().to_string(),
                 "indexedFiles": index.files.len(),
                 "totalAstSymbols": total_symbols,
                 "syntaxErrorCount": total_errors,
                 "readErrorCount": index.read_errors.len(),
-                "languages": langs
+                "languages": langs,
+                "projects": projects
+            }))
+        }
+        "storm_project_info" => {
+            let kind_filter = args.get("kind").and_then(|v| v.as_str());
+            let mut manifests = index.discover_manifests();
+            if let Some(k) = kind_filter {
+                manifests.retain(|m| m.kind == k);
+            }
+            let total_deps: usize = manifests.iter().map(|m| m.dependencies.len()).sum();
+            let local_deps: usize = manifests
+                .iter()
+                .flat_map(|m| m.dependencies.iter())
+                .filter(|d| d.is_local)
+                .count();
+            ok_json(&json!({
+                "workspaceRoot": index.root.display().to_string(),
+                "manifestCount": manifests.len(),
+                "totalDependencies": total_deps,
+                "localDependencies": local_deps,
+                "manifests": manifests
             }))
         }
         "storm_pack_context" => {
@@ -1483,6 +1521,51 @@ mod tests {
             fs::read_to_string(tmp.join("src/new_mod/item.rs")).unwrap(),
             "pub fn item() -> i32 { 7 }\n"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_project_info_parses_cargo_csproj_and_pubspec_manifests() {
+        let tmp = std::env::temp_dir().join("storm_project_info_v080_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nserde = \"1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("pubspec.yaml"),
+            "name: demo_flutter\nversion: 1.0.0\ndependencies:\n  riverpod: ^2.5.0\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("Demo.csproj"),
+            "<Project><PropertyGroup><AssemblyName>DemoGame</AssemblyName><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        let resp = handle_tool_call("storm_project_info", &json!({}), &mut index, &mut journal);
+        assert!(resp.get("isError").is_none());
+        let text = resp["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["manifestCount"].as_u64(), Some(3));
+
+        let cargo_only = handle_tool_call(
+            "storm_project_info",
+            &json!({ "kind": "cargo" }),
+            &mut index,
+            &mut journal,
+        );
+        let cargo_body: Value =
+            serde_json::from_str(cargo_only["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cargo_body["manifestCount"].as_u64(), Some(1));
+        assert_eq!(cargo_body["manifests"][0]["name"].as_str(), Some("demo_app"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
