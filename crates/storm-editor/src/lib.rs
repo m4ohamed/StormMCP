@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use storm_ast::{find_symbol_resolved, parse_source, SyntaxIssue};
 
@@ -47,18 +49,25 @@ pub struct BatchTxResult {
     pub results: Vec<TxEditResult>,
 }
 
-/// Captures the exact pre-transaction state of a file path so `storm_undo` and semantic
-/// rollback can reverse edits, creations, deletions, and renames uniformly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Captures the exact pre-transaction state of a file path (including Unix permission
+/// bits) so `storm_undo` and semantic rollback reverse edits, creations, deletions,
+/// and renames uniformly without stripping executable bits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileState {
     Absent,
-    Present { content: Vec<u8> },
+    Present {
+        content: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unix_mode: Option<u32>,
+    },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalFileSnapshot {
     pub path: PathBuf,
     pub before: FileState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_dirs: Vec<PathBuf>,
 }
 
 impl JournalFileSnapshot {
@@ -67,23 +76,61 @@ impl JournalFileSnapshot {
             path,
             before: FileState::Present {
                 content: content.into(),
+                unix_mode: None,
             },
+            created_dirs: Vec::new(),
         }
+    }
+
+    pub fn present_with_mode(
+        path: PathBuf,
+        content: impl Into<Vec<u8>>,
+        unix_mode: Option<u32>,
+    ) -> Self {
+        Self {
+            path,
+            before: FileState::Present {
+                content: content.into(),
+                unix_mode,
+            },
+            created_dirs: Vec::new(),
+        }
+    }
+
+    pub fn present_from_disk(path: PathBuf) -> std::io::Result<Self> {
+        let content = fs::read(&path)?;
+        let unix_mode = read_unix_mode(&path);
+        Ok(Self::present_with_mode(path, content, unix_mode))
     }
 
     pub fn absent(path: PathBuf) -> Self {
         Self {
             path,
             before: FileState::Absent,
+            created_dirs: Vec::new(),
+        }
+    }
+
+    pub fn absent_with_dirs(path: PathBuf, created_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            path,
+            before: FileState::Absent,
+            created_dirs,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct JournalEntry {
     tx_id: String,
     tool: String,
     snapshots: Vec<JournalFileSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedJournal {
+    next_seq: u64,
+    entries: Vec<JournalEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +146,16 @@ pub struct UndoResult {
 pub struct EditJournal {
     entries: Vec<JournalEntry>,
     next_seq: u64,
+    storage_path: Option<PathBuf>,
+}
+
+fn fnv1a_64_path(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x00000100000001b3);
+    }
+    h
 }
 
 impl EditJournal {
@@ -106,6 +163,54 @@ impl EditJournal {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a disk-backed `EditJournal` persisted atomically to `storage_path`.
+    /// Existing transactions are reloaded automatically across restarts and crashes.
+    pub fn with_storage(storage_path: PathBuf) -> Self {
+        if let Ok(raw) = fs::read(&storage_path) {
+            if let Ok(persisted) = serde_json::from_slice::<PersistedJournal>(&raw) {
+                return Self {
+                    entries: persisted.entries,
+                    next_seq: persisted.next_seq,
+                    storage_path: Some(storage_path),
+                };
+            }
+        }
+        Self {
+            entries: Vec::new(),
+            next_seq: 0,
+            storage_path: Some(storage_path),
+        }
+    }
+
+    /// Creates a per-workspace disk-backed journal stored outside the repository tree
+    /// (under `temp_dir/storm-mcp-journals/`) so `git status` remains clean.
+    pub fn for_workspace(workspace_root: &Path) -> Self {
+        let canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let hash = fnv1a_64_path(canon.to_string_lossy().as_bytes());
+        let path = std::env::temp_dir()
+            .join("storm-mcp-journals")
+            .join(format!("journal_{:016x}.json", hash));
+        Self::with_storage(path)
+    }
+
+    fn persist(&self) {
+        let Some(ref path) = self.storage_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let payload = PersistedJournal {
+            next_seq: self.next_seq,
+            entries: self.entries.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let _ = atomic_write_file_with_mode(path, &bytes, None);
+        }
     }
 
     pub fn record(&mut self, tool: impl Into<String>, snapshots: Vec<JournalFileSnapshot>) -> String {
@@ -119,6 +224,7 @@ impl EditJournal {
         if self.entries.len() > Self::MAX_ENTRIES {
             self.entries.remove(0);
         }
+        self.persist();
         tx_id
     }
 
@@ -126,6 +232,7 @@ impl EditJournal {
     pub fn discard(&mut self, tx_id: &str) -> bool {
         if let Some(pos) = self.entries.iter().position(|e| e.tx_id == tx_id) {
             self.entries.remove(pos);
+            self.persist();
             true
         } else {
             false
@@ -163,6 +270,7 @@ impl EditJournal {
         match restore_files(&self.entries[idx].snapshots) {
             Ok(n) => {
                 let entry = self.entries.remove(idx);
+                self.persist();
                 UndoResult {
                     undone: true,
                     tx_id: entry.tx_id.clone(),
@@ -191,21 +299,30 @@ impl EditJournal {
     }
 }
 
-/// Attempts to restore every snapshot in reverse order (handling both `Present` writes
-/// and `Absent` removals). Never aborts early on the first error so all remaining files
+/// Attempts to restore every snapshot in reverse order (handling `Present` writes with
+/// original Unix permissions, `Absent` file removals, and cleanup of newly created empty
+/// parent directories). Never aborts early on the first error so all remaining files
 /// are still recovered; returns `Err` listing every failure if any file could not be restored.
 pub fn restore_files(snapshots: &[JournalFileSnapshot]) -> Result<usize, String> {
     let mut restored = 0usize;
     let mut failures: Vec<String> = Vec::new();
     for snap in snapshots.iter().rev() {
         let op = match &snap.before {
-            FileState::Present { content } => atomic_write_file(&snap.path, content),
+            FileState::Present { content, unix_mode } => {
+                atomic_write_file_with_mode(&snap.path, content, *unix_mode)
+            }
             FileState::Absent => {
-                if snap.path.exists() {
+                let rm = if snap.path.exists() {
                     fs::remove_file(&snap.path)
                 } else {
                     Ok(())
+                };
+                if rm.is_ok() {
+                    for dir in &snap.created_dirs {
+                        let _ = fs::remove_dir(dir);
+                    }
                 }
+                rm
             }
         };
         match op {
@@ -324,7 +441,58 @@ fn find_new_syntax_errors(before: &[SyntaxIssue], after: &[SyntaxIssue]) -> Vec<
     introduced
 }
 
+fn read_unix_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        fs::metadata(path).ok().map(|m| m.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn apply_unix_mode(path: &Path, mode: Option<u32>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if let Some(m) = mode {
+            fs::set_permissions(path, fs::Permissions::from_mode(m))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Returns newly-to-be-created ancestor directories of `path` ordered deepest-first
+/// so `restore_files` can remove empty created directories cleanly on undo.
+fn collect_missing_parent_dirs(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        cur = dir.parent();
+    }
+    missing
+}
+
 fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    let existing_mode = read_unix_mode(target);
+    atomic_write_file_with_mode(target, data, existing_mode)
+}
+
+fn atomic_write_file_with_mode(
+    target: &Path,
+    data: &[u8],
+    unix_mode: Option<u32>,
+) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
@@ -348,6 +516,7 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
             .open(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all()?;
+        apply_unix_mode(&tmp_path, unix_mode)?;
         Ok(())
     })();
 
@@ -863,6 +1032,8 @@ pub fn apply_create_file(
         );
     }
 
+    let created_dirs = collect_missing_parent_dirs(path);
+    let existing_mode = if existed { read_unix_mode(path) } else { None };
     if let Some(parent) = path.parent() {
         if !parent.exists() {
             if let Err(e) = fs::create_dir_all(parent) {
@@ -886,9 +1057,13 @@ pub fn apply_create_file(
     }
 
     let snapshot = if existed {
-        JournalFileSnapshot::present(path.to_path_buf(), before_str.into_bytes())
+        JournalFileSnapshot::present_with_mode(
+            path.to_path_buf(),
+            before_str.into_bytes(),
+            existing_mode,
+        )
     } else {
-        JournalFileSnapshot::absent(path.to_path_buf())
+        JournalFileSnapshot::absent_with_dirs(path.to_path_buf(), created_dirs.clone())
     };
 
     match atomic_write_file(path, content.as_bytes()) {
@@ -911,21 +1086,26 @@ pub fn apply_create_file(
             },
             vec![snapshot],
         ),
-        Err(e) => (
-            TxEditResult {
-                committed: false,
-                rolled_back: true,
-                dry_run: false,
-                tx_id: None,
-                file: file_display,
-                message: format!("Atomic file creation failed: {}", e),
-                syntax_errors: Vec::new(),
-                lines_before,
-                lines_after: lines_before,
-                diff: None,
-            },
-            Vec::new(),
-        ),
+        Err(e) => {
+            for dir in &created_dirs {
+                let _ = fs::remove_dir(dir);
+            }
+            (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: true,
+                    dry_run: false,
+                    tx_id: None,
+                    file: file_display,
+                    message: format!("Atomic file creation failed: {}", e),
+                    syntax_errors: Vec::new(),
+                    lines_before,
+                    lines_after: lines_before,
+                    diff: None,
+                },
+                Vec::new(),
+            )
+        }
     }
 }
 
@@ -949,6 +1129,7 @@ pub fn apply_delete_file(path: &Path, dry_run: bool) -> (TxEditResult, Vec<Journ
         );
     }
 
+    let before_mode = read_unix_mode(path);
     let before_bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -1004,9 +1185,10 @@ pub fn apply_delete_file(path: &Path, dry_run: bool) -> (TxEditResult, Vec<Journ
                 lines_after: 0,
                 diff: None,
             },
-            vec![JournalFileSnapshot::present(
+            vec![JournalFileSnapshot::present_with_mode(
                 path.to_path_buf(),
                 before_bytes,
+                before_mode,
             )],
         ),
         Err(e) => (
@@ -1089,6 +1271,7 @@ pub fn apply_rename_file(
         );
     }
 
+    let from_mode = read_unix_mode(from);
     let from_bytes = match fs::read(from) {
         Ok(b) => b,
         Err(e) => {
@@ -1110,8 +1293,12 @@ pub fn apply_rename_file(
         }
     };
     let to_before = if to_existed {
+        let to_mode = read_unix_mode(to);
         match fs::read(to) {
-            Ok(b) => FileState::Present { content: b },
+            Ok(b) => FileState::Present {
+                content: b,
+                unix_mode: to_mode,
+            },
             Err(e) => {
                 return (
                     TxEditResult {
@@ -1157,6 +1344,7 @@ pub fn apply_rename_file(
         );
     }
 
+    let created_dirs = collect_missing_parent_dirs(to);
     if let Some(parent) = to.parent() {
         if !parent.exists() {
             if let Err(e) = fs::create_dir_all(parent) {
@@ -1179,63 +1367,77 @@ pub fn apply_rename_file(
         }
     }
 
-    if let Err(e) = atomic_write_file(to, &from_bytes) {
-        return (
-            TxEditResult {
-                committed: false,
-                rolled_back: true,
-                dry_run: false,
-                tx_id: None,
-                file: to_display,
-                message: format!("Failed to write destination file: {}", e),
-                syntax_errors: Vec::new(),
-                lines_before: line_count,
-                lines_after: line_count,
-                diff: None,
-            },
-            Vec::new(),
-        );
-    }
-
-    if let Err(e) = fs::remove_file(from) {
-        let rb = restore_files(&[JournalFileSnapshot {
-            path: to.to_path_buf(),
-            before: to_before,
-        }]);
-        let fully_rb = rb.is_ok();
-        return (
-            TxEditResult {
-                committed: false,
-                rolled_back: fully_rb,
-                dry_run: false,
-                tx_id: None,
-                file: from_display,
-                message: match rb {
-                    Ok(_) => format!(
-                        "ATOMIC ROLLBACK: Failed to remove source after copy ({}); destination restored.",
-                        e
-                    ),
-                    Err(re) => format!(
-                        "PARTIAL ROLLBACK FAILURE: Failed to remove source ({}); destination restore also failed: {}",
-                        e, re
-                    ),
-                },
-                syntax_errors: Vec::new(),
-                lines_before: line_count,
-                lines_after: line_count,
-                diff: None,
-            },
-            Vec::new(),
-        );
-    }
-
     let snapshots = vec![
-        JournalFileSnapshot::present(from.to_path_buf(), from_bytes),
+        JournalFileSnapshot::present_with_mode(from.to_path_buf(), from_bytes.clone(), from_mode),
         JournalFileSnapshot {
             path: to.to_path_buf(),
-            before: to_before,
+            before: to_before.clone(),
+            created_dirs: created_dirs.clone(),
         },
     ];
+
+    // Prefer native atomic `fs::rename` on the same filesystem (zero dual-file crash window,
+    // preserves inode and permissions). Fall back to copy+remove only when `fs::rename` fails
+    // (e.g. cross-device move EXDEV).
+    if fs::rename(from, to).is_err() {
+        if let Err(e) = atomic_write_file_with_mode(to, &from_bytes, from_mode) {
+            for dir in &created_dirs {
+                let _ = fs::remove_dir(dir);
+            }
+            return (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: true,
+                    dry_run: false,
+                    tx_id: None,
+                    file: to_display,
+                    message: format!("Failed to move/write destination file: {}", e),
+                    syntax_errors: Vec::new(),
+                    lines_before: line_count,
+                    lines_after: line_count,
+                    diff: None,
+                },
+                Vec::new(),
+            );
+        }
+
+        if let Err(e) = fs::remove_file(from) {
+            let to_snap = JournalFileSnapshot {
+                path: to.to_path_buf(),
+                before: to_before,
+                created_dirs,
+            };
+            let rb = restore_files(&[to_snap]);
+            let fully_rb = rb.is_ok();
+            // On partial rollback failure, return full pre-rename snapshots so the caller
+            // can record a recoverable `tx_id` in the undo journal.
+            let retained_snaps = if fully_rb { Vec::new() } else { snapshots };
+            return (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: fully_rb,
+                    dry_run: false,
+                    tx_id: None,
+                    file: from_display,
+                    message: match rb {
+                        Ok(_) => format!(
+                            "ATOMIC ROLLBACK: Failed to remove source after cross-device copy ({}); destination restored.",
+                            e
+                        ),
+                        Err(re) => format!(
+                            "PARTIAL ROLLBACK FAILURE: Failed to remove source ({}); destination restore also failed: {}",
+                            e, re
+                        ),
+                    },
+                    syntax_errors: Vec::new(),
+                    lines_before: line_count,
+                    lines_after: line_count,
+                    diff: None,
+                },
+                retained_snaps,
+            );
+        }
+    }
 
     (
         TxEditResult {
@@ -1469,5 +1671,103 @@ mod tests {
         assert_eq!(fs::read_to_string(&f).unwrap(), orig);
 
         let _ = fs::remove_file(&f);
+    }
+
+    #[test]
+    fn journal_persists_to_disk_and_survives_restart() {
+        let dir = std::env::temp_dir().join("storm_v091_wal_persistence");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("wal.json");
+        let target = dir.join("app.rs");
+        let orig = "pub fn answer() -> i32 { 42 }\n";
+        fs::write(&target, orig).unwrap();
+
+        let tx_id = {
+            let mut j1 = EditJournal::with_storage(wal_path.clone());
+            let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+            let id = j1.record("storm_edit_tx", vec![snap]);
+            fs::write(&target, "pub fn answer() -> i32 { 99 }\n").unwrap();
+            id
+        }; // j1 dropped -> simulates crash / server restart
+
+        assert!(wal_path.is_file(), "WAL file must be written to disk");
+        let mut j2 = EditJournal::with_storage(wal_path.clone());
+        let undo = j2.undo(Some(&tx_id));
+        assert!(undo.undone, "reloaded journal must undo persisted tx: {}", undo.message);
+        assert_eq!(fs::read_to_string(&target).unwrap(), orig);
+
+        // Next transaction sequence must continue after reloaded next_seq (no tx-0001 collision).
+        let next_tx = j2.record("storm_edit_tx", Vec::new());
+        assert_eq!(next_tx, "tx-0002");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_and_rename_undo_cleans_up_newly_created_parent_directories() {
+        let dir = std::env::temp_dir().join("storm_v091_dir_cleanup");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut journal = EditJournal::new();
+
+        // 1. Create file in deep new nested dirs, then undo -> dirs removed
+        let deep_file = dir.join("a/b/c/new_mod.rs");
+        let (cr, cr_snaps) =
+            apply_create_file(&deep_file, "pub fn hi() {}\n", false, true, false);
+        assert!(cr.committed);
+        assert!(deep_file.is_file());
+        let tx_cr = journal.record("storm_create_file", cr_snaps);
+        let u_cr = journal.undo(Some(&tx_cr));
+        assert!(u_cr.undone);
+        assert!(!deep_file.exists());
+        assert!(!dir.join("a/b/c").exists());
+        assert!(!dir.join("a").exists(), "newly created empty parent dirs must be removed on undo");
+
+        // 2. Rename file into new nested dirs, then undo -> file restored & empty dirs removed
+        let src_file = dir.join("orig.rs");
+        let dst_file = dir.join("moved/sub/dest.rs");
+        fs::write(&src_file, "pub fn orig() {}\n").unwrap();
+        let (rn, rn_snaps) = apply_rename_file(&src_file, &dst_file, false, false);
+        assert!(rn.committed);
+        assert!(!src_file.exists() && dst_file.is_file());
+        let tx_rn = journal.record("storm_rename_file", rn_snaps);
+        let u_rn = journal.undo(Some(&tx_rn));
+        assert!(u_rn.undone);
+        assert!(src_file.is_file());
+        assert!(!dst_file.exists());
+        assert!(!dir.join("moved").exists(), "newly created empty rename target dirs must be removed on undo");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_unix_executable_permissions_across_edit_delete_and_undo() {
+        let dir = std::env::temp_dir().join("storm_v091_unix_perms");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("deploy.py");
+        let orig = "def run():\n    return 1\n";
+        fs::write(&script, orig).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Edit preserves 0o755
+        let edit_res = apply_transactional_replace(&script, "return 1", "return 2", true, false);
+        assert!(edit_res.committed);
+        let mode_after_edit = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after_edit, 0o755, "atomic_write_file must preserve +x mode");
+
+        // Delete + undo restores 0o755
+        let mut journal = EditJournal::new();
+        let (del_res, del_snaps) = apply_delete_file(&script, false);
+        assert!(del_res.committed);
+        let tx = journal.record("storm_delete_file", del_snaps);
+        let u = journal.undo(Some(&tx));
+        assert!(u.undone);
+        let mode_after_undo = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after_undo, 0o755, "storm_undo must restore +x mode");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

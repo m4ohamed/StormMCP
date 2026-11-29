@@ -12,4 +12,5 @@ categories.workspace = true
 
 [dependencies]
 serde.workspace = true
-storm-ast = { version = "0.9.0", path = "../storm-ast" }
+serde_json.workspace = true
+storm-ast = { version = "0.9.1", path = "../storm-ast" }
