@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.5] - 2026-11-30
+- **Fail-Closed Startup WAL Recovery (`storm-editor`, `storm-server`):** Upgraded `EditJournal::recover_incomplete()` to return `Result<RecoveryReport, String>`. If persisting the updated WAL fails after restoring files, `EditJournal` restores its in-memory entries for retry and locks the workspace fail-closed (`WAL RECOVERY PERSIST FAILED`), refusing all subsequent writes until WAL storage is writable. `storm-server` now checks `journal.corruption_error()` at startup instead of reporting normal write-ready status.
+- **Consistent `mark_rollback_required()` & Complete 4-Point Fault Injection (`storm-editor`):** Hardened `mark_rollback_required()` to restore previous status if `persist()` fails, added the 4th explicit crash point (post-batch mutation before `commit()`) directly inside `fault_injection_crash_points_across_wal_lifecycle`, and added `recovery_persist_failure_locks_journal_fail_closed`.
+- **Durability Documentation (`README.md`):** Explicitly documented multi-file rollback semantics (best-effort full restoration with partial-failure `tx_id` retention vs hardware multi-file atomicity).
+
 ## [0.9.4] - 2026-11-29
 - **Zero Silent WAL Failures in `undo()` and `discard()` (`storm-editor`, `storm-server`):** Upgraded `EditJournal::discard()` to return `Result<bool, String>` (restoring in-memory state if `persist()` fails) and hardened `EditJournal::undo()` so if restoring files succeeds but persisting WAL removal fails, the entry is retained in memory and `undo()` returns `undone: false` with an explicit `PARTIAL UNDO FAILURE` diagnostic instead of falsely reporting success. Updated `finalize_edit_tx` to surface WAL cleanup failures and retain `tx_id` rather than claiming a clean rollback.
 - **Explicit Unix Directory `fsync` Error Handling (`storm-editor`):** Replaced silent `let _ = dir.sync_all()` with `sync_parent_dir()`, propagating real I/O errors while gracefully tolerating `InvalidInput`/`Unsupported`/`PermissionDenied` on filesystems that do not support directory `fsync`.

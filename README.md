@@ -1,4 +1,4 @@
-# StormMCP (`v0.9.4`)
+# StormMCP (`v0.9.5`)
 
 [![CI & Release](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 
@@ -14,6 +14,7 @@ StormMCP separates fast syntax safety from compiler/type-level verification:
 ## Durability Guarantees & Limits
 
 - **What StormMCP guarantees:** All 6 write tools (`storm_edit_tx`, `storm_edit_symbol`, `storm_edit_batch`, `storm_create_file`, `storm_delete_file`, `storm_rename_file`) write pre-edit snapshots to a per-workspace Write-Ahead Log (`Prepared`) before touching workspace files, fail closed if WAL preparation or commit fails, preserve corrupted WAL files without overwriting them, and automatically roll back incomplete transactions on startup. Neither `undo()` nor rollback `discard()` reports clean success if updating the on-disk WAL fails.
+- **Multi-file rollback semantics:** `restore_files()` uses best-effort full restoration with partial-failure retention—if restoring one file in a multi-file batch fails, it continues restoring all remaining files and retains `tx_id` (`RollbackRequired`) for manual/startup retry rather than claiming hardware-level multi-file atomicity.
 - **What depends on OS/filesystem:** Atomic replacement relies on sibling temp file + `sync_all()` + `fs::rename` + parent-directory `fsync` on Unix (real I/O errors propagate; `InvalidInput`/`Unsupported`/`PermissionDenied` on virtual filesystems such as `tmpfs`/`overlayfs` degrade gracefully). Cross-device renames fall back to copy+remove with snapshot retention. Hardware/controller write-cache lies or sudden kernel/disk corruption outside standard POSIX/Win32 semantics cannot be guaranteed by userspace software alone.
 
 ## Reproducible Benchmarks & Context Eval

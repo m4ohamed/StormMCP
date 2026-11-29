@@ -266,16 +266,22 @@ impl EditJournal {
             return journal;
         }
 
-        let report = journal.recover_incomplete();
-        if report.recovered_transactions > 0 || !report.failed_transactions.is_empty() {
-            eprintln!(
-                "[StormMCP] Startup WAL recovery: recovered {} tx ({} files), {} failed",
-                report.recovered_transactions,
-                report.restored_files,
-                report.failed_transactions.len()
-            );
+        match journal.recover_incomplete() {
+            Ok(report) => {
+                if report.recovered_transactions > 0 || !report.failed_transactions.is_empty() {
+                    eprintln!(
+                        "[StormMCP] Startup WAL recovery: recovered {} tx ({} files), {} failed",
+                        report.recovered_transactions,
+                        report.restored_files,
+                        report.failed_transactions.len()
+                    );
+                }
+                journal.last_recovery = report;
+            }
+            Err(err) => {
+                eprintln!("[StormMCP] ERROR: {}", err);
+            }
         }
-        journal.last_recovery = report;
         journal
     }
 
@@ -387,19 +393,32 @@ impl EditJournal {
     /// Marks an incomplete transaction as `RollbackRequired` so startup recovery or `storm_undo`
     /// can retry restoring pre-edit snapshots.
     pub fn mark_rollback_required(&mut self, tx_id: &str) -> Result<(), String> {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.tx_id == tx_id) else {
+        if let Some(ref err) = self.corrupted_error {
+            return Err(err.clone());
+        }
+        let Some(pos) = self.entries.iter().position(|e| e.tx_id == tx_id) else {
             return Err(format!(
                 "Transaction '{}' not found in WAL to mark rollback required.",
                 tx_id
             ));
         };
-        entry.status = TxStatus::RollbackRequired;
-        self.persist()
+        let prev = self.entries[pos].status;
+        self.entries[pos].status = TxStatus::RollbackRequired;
+        if let Err(e) = self.persist() {
+            self.entries[pos].status = prev;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Automatically rolls back any `Prepared` or `RollbackRequired` transactions left behind
-    /// by a crash or partial rollback failure.
-    pub fn recover_incomplete(&mut self) -> RecoveryReport {
+    /// by a crash or partial rollback failure. Fails closed (locking writes and retaining entries)
+    /// if persisting the post-recovery WAL state fails.
+    pub fn recover_incomplete(&mut self) -> Result<RecoveryReport, String> {
+        if let Some(ref err) = self.corrupted_error {
+            return Err(err.clone());
+        }
+        let backup = self.entries.clone();
         let mut report = RecoveryReport::default();
         let mut mutated = false;
 
@@ -428,10 +447,19 @@ impl EditJournal {
 
         if mutated {
             if let Err(e) = self.persist() {
-                eprintln!("[StormMCP] Warning: WAL persist failed after recovery: {}", e);
+                self.entries = backup;
+                let msg = format!(
+                    "WAL RECOVERY PERSIST FAILED: recovered {} tx ({} files), {} failed, but failed to persist updated WAL ({}). Refusing writes until WAL storage is writable.",
+                    report.recovered_transactions,
+                    report.restored_files,
+                    report.failed_transactions.len(),
+                    e
+                );
+                self.corrupted_error = Some(msg.clone());
+                return Err(msg);
             }
         }
-        report
+        Ok(report)
     }
 
     pub fn record(&mut self, tool: impl Into<String>, snapshots: Vec<JournalFileSnapshot>) -> String {
@@ -2323,7 +2351,24 @@ mod tests {
             assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
         }
 
-        // Point 3: Crash during recovery when one target parent directory is missing ->
+        // Point 3: Crash after mutating ALL files in the batch, right before commit().
+        {
+            let mut j = EditJournal::with_storage(wal_path.clone());
+            let s1 = JournalFileSnapshot::present_from_disk(f1.clone()).unwrap();
+            let s2 = JournalFileSnapshot::present_from_disk(f2.clone()).unwrap();
+            let _tx = j.prepare("storm_edit_batch", vec![s1, s2]).unwrap();
+            fs::write(&f1, "pub fn one() -> i32 { 111 }\n").unwrap();
+            fs::write(&f2, "pub fn two() -> i32 { 222 }\n").unwrap();
+        }
+        {
+            let j = EditJournal::with_storage(wal_path.clone());
+            assert_eq!(j.last_recovery.recovered_transactions, 1);
+            assert_eq!(j.last_recovery.restored_files, 2);
+            assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+            assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
+        }
+
+        // Point 4: Crash during recovery when one target parent directory is missing ->
         // transitions to RollbackRequired and retains the transaction for retry.
         let nested_dir = dir.join("vanishing");
         fs::create_dir_all(&nested_dir).unwrap();
@@ -2348,6 +2393,48 @@ mod tests {
             assert!(j.last_recovery.failed_transactions.is_empty());
             assert_eq!(fs::read_to_string(&f3).unwrap(), "pub fn three() -> i32 { 3 }\n");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_persist_failure_locks_journal_fail_closed() {
+        let dir = std::env::temp_dir().join("storm_v095_recovery_persist_fail");
+        let _ = fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal_holder");
+        fs::create_dir_all(&wal_dir).unwrap();
+        let wal_path = wal_dir.join("wal.json");
+        let target = dir.join("a.rs");
+        let orig = "pub fn a() -> i32 { 1 }\n";
+        fs::write(&target, orig).unwrap();
+
+        let mut journal = EditJournal::with_storage(wal_path);
+        let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let _tx = journal.prepare("storm_edit_tx", vec![snap]).unwrap();
+        fs::write(&target, "pub fn a() -> i32 { 999 }\n").unwrap();
+
+        // Block WAL storage so persisting post-recovery cleanup fails.
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+
+        let err = journal
+            .recover_incomplete()
+            .expect_err("recovery must fail closed when WAL persist fails");
+        assert!(err.contains("WAL RECOVERY PERSIST FAILED"), "{}", err);
+        assert!(
+            journal.corruption_error().is_some(),
+            "journal must enter fail-closed locked state after recovery persist failure"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            orig,
+            "target file must still have been restored during recovery"
+        );
+        let write_attempt = journal.prepare("storm_edit_tx", Vec::new());
+        assert!(
+            write_attempt.is_err(),
+            "new writes must be refused after WAL RECOVERY PERSIST FAILED"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
