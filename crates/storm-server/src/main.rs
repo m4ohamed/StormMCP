@@ -227,11 +227,32 @@ fn finalize_edit_tx<T: CommitOutcome>(
     }
 
     if let Some(id) = recorded_tx_id {
-        if let Err(e) = journal.commit(&id) {
-            eprintln!(
-                "[StormMCP] Warning: failed to persist WAL COMMITTED state for '{}': {}",
-                id, e
-            );
+        if let Err(commit_err) = journal.commit(&id) {
+            match restore_files(&snapshots) {
+                Ok(_) => {
+                    journal.discard(&id);
+                    res.mark_semantic_rollback(
+                        format!(
+                            "WAL COMMIT FAILED (rolled back atomically): {}",
+                            commit_err
+                        ),
+                        true,
+                    );
+                }
+                Err(restore_err) => {
+                    let _ = journal.mark_rollback_required(&id);
+                    res.set_tx_id(id.clone());
+                    res.mark_semantic_rollback(
+                        format!(
+                            "CRITICAL WAL COMMIT + PARTIAL ROLLBACK FAILURE: commit error: {}; restore error: {}. Transaction '{}' retained for recovery.",
+                            commit_err, restore_err, id
+                        ),
+                        false,
+                    );
+                }
+            }
+            index.sync_incremental();
+            return err_json(&res);
         }
         res.set_tx_id(id);
     }
@@ -1803,6 +1824,68 @@ mod tests {
         let u = journal.undo(Some(tx_id));
         assert!(u.undone, "expected retained tx_id to undo cleanly: {}", u.message);
         assert!(src.is_file() && !dst.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finalize_edit_tx_rolls_back_fail_closed_when_wal_commit_fails() {
+        let tmp = std::env::temp_dir().join("storm_v093_wal_commit_fail_closed");
+        let _ = fs::remove_dir_all(&tmp);
+        let wal_dir = tmp.join("wal_holder");
+        fs::create_dir_all(&wal_dir).unwrap();
+        let wal_path = wal_dir.join("wal.json");
+        let target = tmp.join("app.rs");
+        let orig = "pub fn x() -> i32 { 1 }\n";
+        fs::write(&target, orig).unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::with_storage(wal_path);
+        let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let tx_id = journal.prepare("storm_edit_tx", vec![snap.clone()]).unwrap();
+
+        // Simulate successful file mutation, then make WAL storage unwritable before commit().
+        fs::write(&target, "pub fn x() -> i32 { 99 }\n").unwrap();
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+
+        let res = TxEditResult {
+            committed: true,
+            rolled_back: false,
+            dry_run: false,
+            tx_id: None,
+            file: target.display().to_string(),
+            message: "Committed.".to_string(),
+            syntax_errors: Vec::new(),
+            lines_before: 1,
+            lines_after: 1,
+            diff: None,
+        };
+
+        let out = finalize_edit_tx(
+            "storm_edit_tx",
+            res,
+            VerifyMode::Syntax,
+            &json!({}),
+            vec![snap],
+            Some(tx_id),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(out.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let body: Value =
+            serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["committed"], false);
+        assert_eq!(body["rolled_back"], true);
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("WAL COMMIT FAILED"));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            orig,
+            "file must be atomically rolled back when WAL commit fails"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

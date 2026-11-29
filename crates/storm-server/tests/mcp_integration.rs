@@ -730,3 +730,157 @@ fn edit_batch_undo_restores_all_files_atomically() {
     assert_eq!(h.read("a.rs"), FILE_A);
     assert_eq!(h.read("b.rs"), FILE_B);
 }
+
+#[test]
+fn real_process_crash_recovery_multi_restart_undo_and_corrupt_wal_guard() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let base = std::env::temp_dir().join(format!(
+        "storm_v093_e2e_wal_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        n
+    ));
+    let ws = base.join("ws");
+    let state = base.join("state");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let ws = fs::canonicalize(&ws).unwrap();
+    let target = ws.join("a.rs");
+    fs::write(&target, "pub fn a() -> i32 { 1 }\n").unwrap();
+
+    let spawn_server = |ws_dir: &Path, state_dir: &Path| -> (Child, ChildStdin, BufReader<ChildStdout>) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_storm-mcp"))
+            .arg(ws_dir)
+            .env("XDG_STATE_HOME", state_dir)
+            .env("LOCALAPPDATA", state_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn storm-mcp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        (child, stdin, stdout)
+    };
+
+    let call_tool = |stdin: &mut ChildStdin, stdout: &mut BufReader<ChildStdout>, id: u64, name: &str, args: Value| -> Value {
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        writeln!(stdin, "{}", req).unwrap();
+        stdin.flush().unwrap();
+        let mut buf = String::new();
+        let read_n = stdout.read_line(&mut buf).unwrap();
+        assert!(read_n > 0, "server closed stdout unexpectedly");
+        let resp: Value = serde_json::from_str(buf.trim()).unwrap();
+        resp["result"].clone()
+    };
+
+    // Phase 1: Two edits in process #1, then hard-kill the process.
+    {
+        let (mut child, mut stdin, mut stdout) = spawn_server(&ws, &state);
+        let r1 = call_tool(
+            &mut stdin,
+            &mut stdout,
+            1,
+            "storm_edit_tx",
+            json!({"filePath": "a.rs", "oldText": "{ 1 }", "newText": "{ 2 }"}),
+        );
+        assert!(!is_error(&r1), "{}", text(&r1));
+        let r2 = call_tool(
+            &mut stdin,
+            &mut stdout,
+            2,
+            "storm_edit_tx",
+            json!({"filePath": "a.rs", "oldText": "{ 2 }", "newText": "{ 3 }"}),
+        );
+        assert!(!is_error(&r2), "{}", text(&r2));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "pub fn a() -> i32 { 3 }\n");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // Phase 2: Fresh process #2 performs multi-step LIFO undo across restart.
+    {
+        let (mut child, mut stdin, mut stdout) = spawn_server(&ws, &state);
+        let u2 = call_tool(&mut stdin, &mut stdout, 1, "storm_undo", json!({}));
+        assert!(!is_error(&u2), "{}", text(&u2));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "pub fn a() -> i32 { 2 }\n");
+
+        let u1 = call_tool(&mut stdin, &mut stdout, 2, "storm_undo", json!({}));
+        assert!(!is_error(&u1), "{}", text(&u1));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "pub fn a() -> i32 { 1 }\n");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // Locate the exact WAL file created by storm-mcp inside the isolated state directory.
+    let journals_dir = state.join("storm-mcp").join("journals");
+    let wal_file = fs::read_dir(&journals_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .expect("expected storm-mcp to create a per-workspace WAL json file");
+
+    // Phase 3: Inject an incomplete Prepared transaction + torn file on disk, then spawn
+    // real storm-mcp process #3 and verify automatic startup crash recovery.
+    {
+        let mut j = storm_editor::EditJournal::with_storage(wal_file.clone());
+        let snap = storm_editor::JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let _tx = j.prepare("storm_edit_tx", vec![snap]).unwrap();
+        fs::write(&target, "pub fn a() -> i32 { 777 /* crashed mid-tx */ }\n").unwrap();
+    }
+    {
+        let (mut child, mut stdin, mut stdout) = spawn_server(&ws, &state);
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}});
+        writeln!(stdin, "{}", req).unwrap();
+        stdin.flush().unwrap();
+        let mut buf = String::new();
+        stdout.read_line(&mut buf).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "pub fn a() -> i32 { 1 }\n",
+            "real storm-mcp startup must recover crashed Prepared transaction automatically"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // Phase 4: Corrupt the WAL file on disk and verify real storm-mcp process #4 fails
+    // closed on writes without overwriting the corrupted WAL file.
+    let corrupt_payload = b"{ broken wal json";
+    fs::write(&wal_file, corrupt_payload).unwrap();
+    {
+        let (mut child, mut stdin, mut stdout) = spawn_server(&ws, &state);
+        let r = call_tool(
+            &mut stdin,
+            &mut stdout,
+            1,
+            "storm_edit_tx",
+            json!({"filePath": "a.rs", "oldText": "{ 1 }", "newText": "{ 42 }"}),
+        );
+        assert!(is_error(&r), "edit must fail closed when WAL is corrupted");
+        assert!(
+            text(&r).contains("Corrupted WAL"),
+            "unexpected error: {}",
+            text(&r)
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "pub fn a() -> i32 { 1 }\n",
+            "workspace file must remain untouched when WAL is corrupted"
+        );
+        assert_eq!(
+            fs::read(&wal_file).unwrap(),
+            corrupt_payload,
+            "corrupted WAL file must be preserved untouched on disk"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
