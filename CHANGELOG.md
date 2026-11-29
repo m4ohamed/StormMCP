@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.2] - 2026-11-29
+- **True Write-Ahead Crash-Recovery WAL (`storm-editor`, `storm-server`):** Upgraded `EditJournal` from post-commit persistence to a strict write-ahead state machine (`TxStatus::Prepared`, `TxStatus::Committed`, `TxStatus::RollbackRequired`) with fallible `persist() -> Result<(), String>`. All 6 write tools (`storm_edit_tx`, `storm_edit_symbol`, `storm_edit_batch`, `storm_create_file`, `storm_delete_file`, `storm_rename_file`) now call `journal.prepare()` and durably flush pre-edit snapshots **before** touching any workspace file, aborting fail-closed if the WAL write fails.
+- **Automatic Startup Crash Recovery (`EditJournal::recover_incomplete`):** Opening a workspace journal via `EditJournal::with_storage` / `EditJournal::for_workspace` now automatically detects any `Prepared` or `RollbackRequired` transactions left behind by a mid-transaction crash, restores all pre-edit file states (including Unix permissions and cleanup of newly created empty directories), and reports recovery counts.
+- **Crash- & Fault-Injection Tests:** Added unit tests proving fail-closed WAL prepare on unwritable storage, automatic startup recovery of a crashed multi-file `Prepared` batch, and automatic cleanup of a crashed `Prepared` nested-directory file creation.
+
 ## [0.9.1] - 2026-11-29
 - **Persistent Disk-Backed `EditJournal` WAL (`storm-editor`, `storm-server`):** Upgraded `EditJournal` to persist transactions atomically to a per-workspace JSON WAL (`EditJournal::with_storage` / `EditJournal::for_workspace`, stored outside the repo under `temp_dir/storm-mcp-journals/` so `git status` stays clean) and reload automatically on restart without losing `storm_undo` history or colliding `tx_id`s.
 - **True Atomic `fs::rename` & Partial-Rollback Snapshot Retention (`storm-editor`, `storm-server`):** Upgraded `apply_rename_file` to use native OS `fs::rename` first (atomic on the same filesystem, zero dual-file crash window) with a cross-device fallback that returns full pre-edit `snapshots` on partial rollback failure so `finalize_edit_tx` retains a recoverable `tx_id` for `storm_undo`.

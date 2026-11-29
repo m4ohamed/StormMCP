@@ -120,10 +120,23 @@ impl JournalFileSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxStatus {
+    Prepared,
+    Committed,
+    RollbackRequired,
+}
+
+fn default_committed_status() -> TxStatus {
+    TxStatus::Committed
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JournalEntry {
     tx_id: String,
     tool: String,
+    #[serde(default = "default_committed_status")]
+    status: TxStatus,
     snapshots: Vec<JournalFileSnapshot>,
 }
 
@@ -131,6 +144,13 @@ struct JournalEntry {
 struct PersistedJournal {
     next_seq: u64,
     entries: Vec<JournalEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub recovered_transactions: usize,
+    pub restored_files: usize,
+    pub failed_transactions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +167,7 @@ pub struct EditJournal {
     entries: Vec<JournalEntry>,
     next_seq: u64,
     storage_path: Option<PathBuf>,
+    pub last_recovery: RecoveryReport,
 }
 
 fn persistent_journal_base_dir() -> PathBuf {
@@ -189,26 +210,49 @@ impl EditJournal {
     }
 
     /// Creates a disk-backed `EditJournal` persisted atomically to `storage_path`.
-    /// Existing transactions are reloaded automatically across restarts and crashes.
+    /// Automatically runs crash recovery on any incomplete (`Prepared` / `RollbackRequired`)
+    /// transactions left behind by an unexpected process crash.
     pub fn with_storage(storage_path: PathBuf) -> Self {
-        if let Ok(raw) = fs::read(&storage_path) {
+        let mut journal = if let Ok(raw) = fs::read(&storage_path) {
             if let Ok(persisted) = serde_json::from_slice::<PersistedJournal>(&raw) {
-                return Self {
+                Self {
                     entries: persisted.entries,
                     next_seq: persisted.next_seq,
                     storage_path: Some(storage_path),
-                };
+                    last_recovery: RecoveryReport::default(),
+                }
+            } else {
+                Self {
+                    entries: Vec::new(),
+                    next_seq: 0,
+                    storage_path: Some(storage_path),
+                    last_recovery: RecoveryReport::default(),
+                }
             }
+        } else {
+            Self {
+                entries: Vec::new(),
+                next_seq: 0,
+                storage_path: Some(storage_path),
+                last_recovery: RecoveryReport::default(),
+            }
+        };
+
+        let report = journal.recover_incomplete();
+        if report.recovered_transactions > 0 || !report.failed_transactions.is_empty() {
+            eprintln!(
+                "[StormMCP] Startup WAL recovery: recovered {} tx ({} files), {} failed",
+                report.recovered_transactions,
+                report.restored_files,
+                report.failed_transactions.len()
+            );
         }
-        Self {
-            entries: Vec::new(),
-            next_seq: 0,
-            storage_path: Some(storage_path),
-        }
+        journal.last_recovery = report;
+        journal
     }
 
     /// Creates a per-workspace disk-backed journal stored outside the repository tree
-    /// (preferring a persistent user state/cache directory so journals survive OS reboots
+    /// (preferring a persistent user state directory so journals survive OS reboots
     /// without dirtying `git status`, falling back to `temp_dir` if unavailable).
     pub fn for_workspace(workspace_root: &Path) -> Self {
         let canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
@@ -218,40 +262,131 @@ impl EditJournal {
         Self::with_storage(path)
     }
 
-    fn persist(&self) {
+    fn persist(&self) -> Result<(), String> {
         let Some(ref path) = self.storage_path else {
-            return;
+            return Ok(());
         };
         if let Some(parent) = path.parent() {
             if !parent.exists() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    eprintln!(
-                        "[StormMCP] Warning: failed to create journal directory '{}': {}",
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create journal directory '{}': {}",
                         parent.display(),
                         e
-                    );
-                    return;
-                }
+                    )
+                })?;
             }
         }
         let payload = PersistedJournal {
             next_seq: self.next_seq,
             entries: self.entries.clone(),
         };
-        match serde_json::to_vec(&payload) {
-            Ok(bytes) => {
-                if let Err(e) = atomic_write_file_with_mode(path, &bytes, None) {
-                    eprintln!(
-                        "[StormMCP] Warning: failed to persist undo journal '{}': {}",
-                        path.display(),
-                        e
-                    );
-                }
-            }
-            Err(e) => {
-                eprintln!("[StormMCP] Warning: failed to serialize undo journal: {}", e);
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| format!("failed to serialize undo journal: {}", e))?;
+        atomic_write_file_with_mode(path, &bytes, None).map_err(|e| {
+            format!(
+                "failed to persist undo journal '{}': {}",
+                path.display(),
+                e
+            )
+        })
+    }
+
+    fn evict_oldest_committed(&mut self) {
+        while self.entries.len() > Self::MAX_ENTRIES {
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| e.status == TxStatus::Committed)
+            {
+                self.entries.remove(pos);
+            } else {
+                break;
             }
         }
+    }
+
+    /// Write-Ahead Log phase 1: durably persists pre-edit snapshots in `Prepared` state
+    /// BEFORE any workspace file is modified. Fails closed if the WAL write fails.
+    pub fn prepare(
+        &mut self,
+        tool: impl Into<String>,
+        snapshots: Vec<JournalFileSnapshot>,
+    ) -> Result<String, String> {
+        self.next_seq += 1;
+        let tx_id = format!("tx-{:04}", self.next_seq);
+        self.entries.push(JournalEntry {
+            tx_id: tx_id.clone(),
+            tool: tool.into(),
+            status: TxStatus::Prepared,
+            snapshots,
+        });
+        if let Err(e) = self.persist() {
+            self.entries.pop();
+            self.next_seq -= 1;
+            return Err(e);
+        }
+        Ok(tx_id)
+    }
+
+    /// Write-Ahead Log phase 2: marks a prepared transaction `Committed` and flushes the WAL.
+    pub fn commit(&mut self, tx_id: &str) -> Result<(), String> {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.tx_id == tx_id) else {
+            return Err(format!("Transaction '{}' not found in WAL to commit.", tx_id));
+        };
+        entry.status = TxStatus::Committed;
+        self.evict_oldest_committed();
+        self.persist()
+    }
+
+    /// Marks an incomplete transaction as `RollbackRequired` so startup recovery or `storm_undo`
+    /// can retry restoring pre-edit snapshots.
+    pub fn mark_rollback_required(&mut self, tx_id: &str) -> Result<(), String> {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.tx_id == tx_id) else {
+            return Err(format!(
+                "Transaction '{}' not found in WAL to mark rollback required.",
+                tx_id
+            ));
+        };
+        entry.status = TxStatus::RollbackRequired;
+        self.persist()
+    }
+
+    /// Automatically rolls back any `Prepared` or `RollbackRequired` transactions left behind
+    /// by a crash or partial rollback failure.
+    pub fn recover_incomplete(&mut self) -> RecoveryReport {
+        let mut report = RecoveryReport::default();
+        let mut mutated = false;
+
+        for idx in (0..self.entries.len()).rev() {
+            if !matches!(
+                self.entries[idx].status,
+                TxStatus::Prepared | TxStatus::RollbackRequired
+            ) {
+                continue;
+            }
+            match restore_files(&self.entries[idx].snapshots) {
+                Ok(n) => {
+                    self.entries.remove(idx);
+                    report.recovered_transactions += 1;
+                    report.restored_files += n;
+                    mutated = true;
+                }
+                Err(e) => {
+                    let id = self.entries[idx].tx_id.clone();
+                    self.entries[idx].status = TxStatus::RollbackRequired;
+                    report.failed_transactions.push(format!("{}: {}", id, e));
+                    mutated = true;
+                }
+            }
+        }
+
+        if mutated {
+            if let Err(e) = self.persist() {
+                eprintln!("[StormMCP] Warning: WAL persist failed after recovery: {}", e);
+            }
+        }
+        report
     }
 
     pub fn record(&mut self, tool: impl Into<String>, snapshots: Vec<JournalFileSnapshot>) -> String {
@@ -260,12 +395,13 @@ impl EditJournal {
         self.entries.push(JournalEntry {
             tx_id: tx_id.clone(),
             tool: tool.into(),
+            status: TxStatus::Committed,
             snapshots,
         });
-        if self.entries.len() > Self::MAX_ENTRIES {
-            self.entries.remove(0);
+        self.evict_oldest_committed();
+        if let Err(e) = self.persist() {
+            eprintln!("[StormMCP] Warning: {}", e);
         }
-        self.persist();
         tx_id
     }
 
@@ -273,7 +409,9 @@ impl EditJournal {
     pub fn discard(&mut self, tx_id: &str) -> bool {
         if let Some(pos) = self.entries.iter().position(|e| e.tx_id == tx_id) {
             self.entries.remove(pos);
-            self.persist();
+            if let Err(e) = self.persist() {
+                eprintln!("[StormMCP] Warning: {}", e);
+            }
             true
         } else {
             false
@@ -311,7 +449,9 @@ impl EditJournal {
         match restore_files(&self.entries[idx].snapshots) {
             Ok(n) => {
                 let entry = self.entries.remove(idx);
-                self.persist();
+                if let Err(e) = self.persist() {
+                    eprintln!("[StormMCP] Warning: {}", e);
+                }
                 UndoResult {
                     undone: true,
                     tx_id: entry.tx_id.clone(),
@@ -511,7 +651,7 @@ fn apply_unix_mode(path: &Path, mode: Option<u32>) -> std::io::Result<()> {
 
 /// Returns newly-to-be-created ancestor directories of `path` ordered deepest-first
 /// so `restore_files` can remove empty created directories cleanly on undo.
-fn collect_missing_parent_dirs(path: &Path) -> Vec<PathBuf> {
+pub fn collect_missing_parent_dirs(path: &Path) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     let mut cur = path.parent();
     while let Some(dir) = cur {
@@ -1808,6 +1948,89 @@ mod tests {
         assert!(u.undone);
         let mode_after_undo = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode_after_undo, 0o755, "storm_undo must restore +x mode");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_prepare_fails_closed_when_storage_is_unwritable() {
+        let dir = std::env::temp_dir().join("storm_v092_wal_fail_closed");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Create a regular file where the WAL parent directory would need to be created.
+        let blocking_file = dir.join("not_a_dir");
+        fs::write(&blocking_file, "blocker").unwrap();
+        let impossible_wal = blocking_file.join("wal.json");
+
+        let mut journal = EditJournal::with_storage(impossible_wal);
+        let res = journal.prepare(
+            "storm_edit_tx",
+            vec![JournalFileSnapshot::present(dir.join("a.rs"), b"fn a() {}\n".to_vec())],
+        );
+        assert!(res.is_err(), "prepare must fail closed when WAL cannot be persisted");
+        assert!(
+            journal.undo(None).undone == false,
+            "failed prepare must not leave ghost entries in memory"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_recovery_rolls_back_crashed_prepared_multi_file_batch() {
+        let dir = std::env::temp_dir().join("storm_v092_crash_recovery_batch");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("wal.json");
+        let f1 = dir.join("a.rs");
+        let f2 = dir.join("b.rs");
+        let orig1 = "pub fn a() -> i32 { 1 }\n";
+        let orig2 = "pub fn b() -> i32 { 2 }\n";
+        fs::write(&f1, orig1).unwrap();
+        fs::write(&f2, orig2).unwrap();
+
+        {
+            let mut j1 = EditJournal::with_storage(wal_path.clone());
+            let s1 = JournalFileSnapshot::present_from_disk(f1.clone()).unwrap();
+            let s2 = JournalFileSnapshot::present_from_disk(f2.clone()).unwrap();
+            let _tx = j1.prepare("storm_edit_batch", vec![s1, s2]).unwrap();
+            // Simulate crash mid-batch: file 1 mutated on disk, file 2 half-written, commit() never called.
+            fs::write(&f1, "pub fn a() -> i32 { 999 }\n").unwrap();
+            fs::write(&f2, "pub fn b() -> i32 { /* torn */ }\n").unwrap();
+        } // j1 dropped -> simulated SIGKILL crash
+
+        let j2 = EditJournal::with_storage(wal_path.clone());
+        assert_eq!(j2.last_recovery.recovered_transactions, 1);
+        assert_eq!(j2.last_recovery.restored_files, 2);
+        assert!(j2.last_recovery.failed_transactions.is_empty());
+        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_recovery_cleans_up_crashed_prepared_create_and_nested_dirs() {
+        let dir = std::env::temp_dir().join("storm_v092_crash_recovery_create");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("wal.json");
+        let new_file = dir.join("nested/deep/created.rs");
+
+        {
+            let mut j1 = EditJournal::with_storage(wal_path.clone());
+            let dirs = collect_missing_parent_dirs(&new_file);
+            let snap = JournalFileSnapshot::absent_with_dirs(new_file.clone(), dirs);
+            let _tx = j1.prepare("storm_create_file", vec![snap]).unwrap();
+            // Simulate crash right after creating dirs and file, before commit().
+            fs::create_dir_all(new_file.parent().unwrap()).unwrap();
+            fs::write(&new_file, "pub fn partial() {}\n").unwrap();
+        }
+
+        let j2 = EditJournal::with_storage(wal_path.clone());
+        assert_eq!(j2.last_recovery.recovered_transactions, 1);
+        assert!(!new_file.exists());
+        assert!(!dir.join("nested").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
