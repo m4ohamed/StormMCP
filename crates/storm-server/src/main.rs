@@ -318,6 +318,7 @@ fn preset_command(preset: &str) -> Option<(&'static str, &'static [&'static str]
     match preset {
         "cargo_check" => Some(("cargo", &["check", "--message-format=short"])),
         "cargo_test" => Some(("cargo", &["test"])),
+        "flutter_analyze" => Some(("flutter", &["analyze", "--no-fatal-infos", "--no-fatal-warnings"])),
         "dart_analyze" => Some(("dart", &["analyze"])),
         "tsc" => Some(("npx", &["tsc", "--noEmit"])),
         "pytest" => Some(("pytest", &["-q"])),
@@ -334,7 +335,11 @@ fn detect_check_preset(root: &Path) -> Option<&'static str> {
     if root.join("Cargo.toml").is_file() {
         Some("cargo_check")
     } else if root.join("pubspec.yaml").is_file() {
-        Some("dart_analyze")
+        if is_flutter_pubspec(&root.join("pubspec.yaml")) {
+            Some("flutter_analyze")
+        } else {
+            Some("dart_analyze")
+        }
     } else if root.join("go.mod").is_file() {
         Some("go_vet")
     } else if root.join("tsconfig.json").is_file() {
@@ -350,6 +355,16 @@ fn detect_check_preset(root: &Path) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn is_flutter_pubspec(pubspec_path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(pubspec_path) else {
+        return false;
+    };
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#') && trimmed == "sdk: flutter"
+    })
 }
 
 fn has_dotnet_project(root: &Path) -> bool {
@@ -1929,6 +1944,39 @@ mod tests {
             fs::read_to_string(&target).unwrap(),
             orig,
             "file must be atomically rolled back when WAL commit fails"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_check_preset_distinguishes_flutter_from_pure_dart() {
+        let tmp = std::env::temp_dir().join("storm_v096_flutter_preset_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let flutter_dir = tmp.join("flutter_app");
+        let dart_dir = tmp.join("dart_pkg");
+        fs::create_dir_all(&flutter_dir).unwrap();
+        fs::create_dir_all(&dart_dir).unwrap();
+
+        fs::write(
+            flutter_dir.join("pubspec.yaml"),
+            "name: sad\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(
+            dart_dir.join("pubspec.yaml"),
+            "name: pure_dart\ndependencies:\n  path: ^1.9.0\n",
+        )
+        .unwrap();
+
+        assert_eq!(detect_check_preset(&flutter_dir), Some("flutter_analyze"));
+        assert_eq!(detect_check_preset(&dart_dir), Some("dart_analyze"));
+        assert_eq!(
+            preset_command("flutter_analyze"),
+            Some((
+                "flutter",
+                &["analyze", "--no-fatal-infos", "--no-fatal-warnings"][..]
+            ))
         );
 
         let _ = fs::remove_dir_all(&tmp);
