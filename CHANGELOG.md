@@ -2,6 +2,9 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.6] - 2026-11-30
+- **Flutter Semantic Gate Preset (`flutter_analyze` — `storm-server`):** Added the `flutter_analyze` preset (`flutter analyze --no-fatal-infos --no-fatal-warnings`) to `preset_command()` and all MCP tool schemas (`protocol.rs`), and upgraded `detect_check_preset()` to automatically select `flutter_analyze` when `pubspec.yaml` declares `sdk: flutter` (falling back to `dart_analyze` for pure Dart packages). Covered by a new unit test.
+
 ## [0.9.5] - 2026-11-30
 - **Fail-Closed Startup WAL Recovery (`storm-editor`, `storm-server`):** Upgraded `EditJournal::recover_incomplete()` to return `Result<RecoveryReport, String>`. If persisting the updated WAL fails after restoring files, `EditJournal` restores its in-memory entries for retry and locks the workspace fail-closed (`WAL RECOVERY PERSIST FAILED`), refusing all subsequent writes until WAL storage is writable. `storm-server` now checks `journal.corruption_error()` at startup instead of reporting normal write-ready status.
 - **Consistent `mark_rollback_required()` & Complete 4-Point Fault Injection (`storm-editor`):** Hardened `mark_rollback_required()` to restore previous status if `persist()` fails, added the 4th explicit crash point (post-batch mutation before `commit()`) directly inside `fault_injection_crash_points_across_wal_lifecycle`, and added `recovery_persist_failure_locks_journal_fail_closed`.
