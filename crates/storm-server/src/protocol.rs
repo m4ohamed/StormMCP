@@ -63,8 +63,19 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_workspace_map",
                 "annotations": ro_local,
-                "description": "Compact overview of indexed files (respecting .gitignore), detected languages (Rust, Dart, TS/TSX, JS, Python, C/C++, C#/Unity), symbol counts, read errors, and syntax health across the workspace.",
+                "description": "Compact overview of indexed files (respecting .gitignore), detected languages (Rust, Dart, TS/TSX, JS, Python, C/C++, C#/Unity, Kotlin, Java, Go, HLSL/Shaders), detected project manifests (Cargo.toml, .csproj, pubspec.yaml), symbol counts, read errors, and syntax health across the workspace.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "storm_project_info",
+                "annotations": ro_local,
+                "description": "Parses project manifests across the workspace (Cargo.toml, .csproj, pubspec.yaml) to report package names, versions, SDK/edition targets, workspace members, and local/external dependencies.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["cargo", "csproj", "pubspec"], "description": "Optional manifest kind filter" }
+                    }
+                }
             },
             {
                 "name": "storm_pack_context",
@@ -103,7 +114,7 @@ pub fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Symbol name, qualified path, or substring to match" },
-                        "kind": { "type": "string", "description": "Optional kind filter (fn, struct, enum, trait, impl, class, mixin, extension, interface, method, def, property, record)" }
+                        "kind": { "type": "string", "description": "Optional kind filter (fn, struct, enum, trait, impl, class, mixin, extension, interface, method, def, property, record, object, annotation, type, cbuffer)" }
                     },
                     "required": ["query"]
                 }
@@ -154,7 +165,7 @@ pub fn tool_definitions() -> Value {
                         "oldText": { "type": "string", "description": "Exact unique snippet to replace" },
                         "newText": { "type": "string", "description": "Replacement snippet" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (Tree-Sitter AST, default), 'check' (AST + compiler/type-checker rollback gate), or 'none'" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build", "go_vet", "go_test", "mvn_compile", "gradle_compile"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
                         "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" },
                         "dryRun": { "type": "boolean", "description": "Validate and return a unified diff preview without writing to disk or recording an undo entry (default: false)" }
@@ -175,7 +186,7 @@ pub fn tool_definitions() -> Value {
                         "symbolKind": { "type": "string", "description": "Optional kind filter to disambiguate duplicate names (e.g. 'method', 'fn', 'class')" },
                         "lineHint": { "type": "integer", "description": "Optional 1-indexed line number to disambiguate overloaded methods" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check' (AST + compiler rollback gate), or 'none'" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build", "go_vet", "go_test", "mvn_compile", "gradle_compile"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
                         "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" },
                         "dryRun": { "type": "boolean", "description": "Validate and return a unified diff preview without writing to disk (default: false)" }
@@ -194,7 +205,7 @@ pub fn tool_definitions() -> Value {
                         "content": { "type": "string", "description": "Full text content to write" },
                         "overwrite": { "type": "boolean", "description": "Allow replacing an existing file (default: false)" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check', or 'none'" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"] },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build", "go_vet", "go_test", "mvn_compile", "gradle_compile"] },
                         "checkTimeoutSecs": { "type": "integer" },
                         "dryRun": { "type": "boolean", "description": "Validate and return a unified diff preview without creating the file (default: false)" }
                     },
@@ -210,7 +221,7 @@ pub fn tool_definitions() -> Value {
                     "properties": {
                         "filePath": { "type": "string", "description": "Workspace-relative path of the file to delete" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate ('none' default for delete; pass 'check' to run compiler gate and restore on failure)" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"] },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build", "go_vet", "go_test", "mvn_compile", "gradle_compile"] },
                         "checkTimeoutSecs": { "type": "integer" },
                         "dryRun": { "type": "boolean", "description": "Preview deletion diff without removing the file (default: false)" }
                     },
@@ -228,7 +239,7 @@ pub fn tool_definitions() -> Value {
                         "toPath": { "type": "string", "description": "Workspace-relative destination file path" },
                         "overwrite": { "type": "boolean", "description": "Allow replacing an existing destination file (default: false)" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate ('none' default for rename; pass 'check' to run compiler gate and revert on failure)" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"] },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build", "go_vet", "go_test", "mvn_compile", "gradle_compile"] },
                         "checkTimeoutSecs": { "type": "integer" },
                         "dryRun": { "type": "boolean", "description": "Validate and preview rename without touching disk (default: false)" }
                     },
@@ -270,7 +281,7 @@ pub fn tool_definitions() -> Value {
                             }
                         },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check' (AST + compiler rollback gate), or 'none'" },
-                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
+                        "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build", "go_vet", "go_test", "mvn_compile", "gradle_compile"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
                         "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" },
                         "dryRun": { "type": "boolean", "description": "Validate all edits and return unified diffs without writing to disk (default: false)" }
@@ -327,11 +338,11 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_run_check",
                 "annotations": ro_local,
-                "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `dart`, `tsc`, `pytest`, `dotnet`) with 1 MiB output bounds.",
+                "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `dart`, `tsc`, `pytest`, `dotnet`, `go`, `mvn`, `gradle`) with 1 MiB output bounds.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "preset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build"] },
+                        "preset": { "type": "string", "enum": ["cargo_check", "cargo_test", "dart_analyze", "tsc", "pytest", "dotnet_build", "go_vet", "go_test", "mvn_compile", "gradle_compile"] },
                         "timeoutSecs": { "type": "integer", "description": "Hard wall-clock timeout in seconds (default: 60)" }
                     },
                     "required": ["preset"]

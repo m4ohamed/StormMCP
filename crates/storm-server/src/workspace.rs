@@ -6,13 +6,15 @@ use std::time::SystemTime;
 use storm_ast::{parse_source, render_compact_signatures, ParsedFile, SupportedLang};
 use storm_spectral::{CodeGraph, ContextItemInput};
 
-const IGNORED_DIRS: &[&str] = &[
+pub(crate) const IGNORED_DIRS: &[&str] = &[
     ".git",
     "target",
     "node_modules",
     "build",
     "dist",
     ".dart_tool",
+    ".gradle",
+    "vendor",
     ".venv",
     "__pycache__",
     ".idea",
@@ -227,11 +229,14 @@ impl WorkspaceIndex {
                 }
             }
 
-            if parsed.language == SupportedLang::CSharp {
+            if matches!(
+                parsed.language,
+                SupportedLang::CSharp | SupportedLang::Java | SupportedLang::Kotlin
+            ) {
                 for sym in &parsed.symbols {
                     if matches!(
                         sym.kind.as_str(),
-                        "class" | "interface" | "struct" | "enum" | "record"
+                        "class" | "interface" | "struct" | "enum" | "record" | "object"
                     ) && sym.name.len() >= 3
                     {
                         let entry = csharp_type_map.entry(sym.name.as_str()).or_default();
@@ -261,9 +266,13 @@ impl WorkspaceIndex {
                 }
             }
 
-            // Unity/C# scripts in the same (or global) namespace reference sibling types
-            // without explicit `using` directives; add lightweight type-reference edges.
-            if parsed.language == SupportedLang::CSharp && !csharp_type_map.is_empty() {
+            // C#/Unity, Java, and Kotlin files in the same package/namespace reference sibling
+            // types without explicit imports; add lightweight type-reference edges.
+            if matches!(
+                parsed.language,
+                SupportedLang::CSharp | SupportedLang::Java | SupportedLang::Kotlin
+            ) && !csharp_type_map.is_empty()
+            {
                 for ident in scan_csharp_code_identifiers(content) {
                     if let Some(candidates) = csharp_type_map.get(ident) {
                         for &cand in candidates {
@@ -295,6 +304,10 @@ impl WorkspaceIndex {
                 )
             })
             .collect()
+    }
+
+    pub fn discover_manifests(&self) -> Vec<crate::manifest::ProjectManifest> {
+        crate::manifest::discover_manifests(&self.canonical_root, IGNORED_DIRS)
     }
 }
 
@@ -629,6 +642,9 @@ mod tests {
         assert!(is_test_path("src/api.spec.ts"));
         assert!(is_test_path("Assets/Tests/PlayerTests.cs"));
         assert!(is_test_path("python/test_client.py"));
+        assert!(is_test_path("pkg/server/handler_test.go"));
+        assert!(is_test_path("src/test/java/OrderServiceTest.java"));
+        assert!(is_test_path("app/src/test/kotlin/UserServiceTest.kt"));
 
         assert!(!is_test_path("src/main.rs"));
         assert!(!is_test_path("src/contest.rs"));
