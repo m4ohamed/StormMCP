@@ -170,9 +170,10 @@ fn finalize_edit_tx<T: CommitOutcome>(
                 let _ = journal.mark_rollback_required(&id);
                 res.set_tx_id(id);
             } else if !snapshots.is_empty() {
-                let id = journal.record(tool_name, snapshots);
-                let _ = journal.mark_rollback_required(&id);
-                res.set_tx_id(id);
+                if let Ok(id) = journal.record(tool_name, snapshots) {
+                    let _ = journal.mark_rollback_required(&id);
+                    res.set_tx_id(id);
+                }
             }
         } else if let Some(id) = prepared_tx_id {
             if let Err(wal_err) = journal.discard(&id) {
@@ -190,7 +191,7 @@ fn finalize_edit_tx<T: CommitOutcome>(
     // recording now only when invoked without a prior prepare (e.g. unit tests).
     let recorded_tx_id = prepared_tx_id.or_else(|| {
         if !snapshots.is_empty() {
-            Some(journal.record(tool_name, snapshots.clone()))
+            journal.record(tool_name, snapshots.clone()).ok()
         } else {
             None
         }
@@ -209,7 +210,8 @@ fn finalize_edit_tx<T: CommitOutcome>(
                                 clean_rb = false;
                                 res.set_tx_id(id.clone());
                                 final_msg = format!(
-                                    "{}\nWARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
+                                    "{}
+WARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
                                     final_msg, id, wal_err
                                 );
                             }
@@ -1346,9 +1348,9 @@ fn main() {
     );
     let mut index = WorkspaceIndex::new(root);
     let mut journal = EditJournal::for_workspace(&index.canonical_root);
-    if let Some(wal_err) = journal.corruption_error() {
+    if let Err(wal_err) = journal.ensure_write_allowed() {
         eprintln!(
-            "[StormMCP v{}] WAL LOCKED (writes refused until WAL is repaired): {}",
+            "[StormMCP v{}] WAL LOCKED (writes refused until resolved): {}",
             env!("CARGO_PKG_VERSION"),
             wal_err
         );
