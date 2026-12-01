@@ -629,11 +629,18 @@ fn walk_node(
         };
         let signature = extract_structural_signature(node, bytes);
         let (end_line, end_byte) = if lang == SupportedLang::Dart && kind == "function_signature" {
-            match node.next_named_sibling() {
-                Some(sibling) if sibling.kind() == "function_body" => {
-                    (sibling.end_position().row + 1, sibling.end_byte())
-                }
-                _ => (node.end_position().row + 1, node.end_byte()),
+            let body_node = node
+                .next_named_sibling()
+                .filter(|s| s.kind() == "function_body")
+                .or_else(|| {
+                    node.parent()
+                        .filter(|p| p.kind() == "method_signature")
+                        .and_then(|p| p.next_named_sibling())
+                        .filter(|s| s.kind() == "function_body")
+                });
+            match body_node {
+                Some(body) => (body.end_position().row + 1, body.end_byte()),
+                None => (node.end_position().row + 1, node.end_byte()),
             }
         } else {
             (node.end_position().row + 1, node.end_byte())
@@ -1208,14 +1215,23 @@ func (s *Server) Start() error {
 
     #[test]
     fn dart_function_signature_span_includes_sibling_function_body() {
-        let dart = "class Counter {\n  int increment(int x) {\n    return x + 1;\n  }\n}\n";
-        let sym = find_unique_symbol(Path::new("lib/counter.dart"), dart, "Counter.increment")
-            .expect("should resolve Dart method");
-        let slice = &dart[sym.start_byte..sym.end_byte];
+        let dart = "int add(int a, int b) {\n  return a + b;\n}\n\nclass Counter {\n  int increment(int x) {\n    return x + 1;\n  }\n}\n";
+        let top_fn = find_unique_symbol(Path::new("lib/counter.dart"), dart, "add")
+            .expect("should resolve top-level Dart function");
+        let top_slice = &dart[top_fn.start_byte..top_fn.end_byte];
         assert!(
-            slice.contains("return x + 1;") && slice.trim_end().ends_with('}'),
-            "Dart symbol span must include function_body, got: {:?}",
-            slice
+            top_slice.contains("return a + b;") && top_slice.trim_end().ends_with('}'),
+            "Top-level Dart function span must include function_body, got: {:?}",
+            top_slice
+        );
+
+        let method = find_unique_symbol(Path::new("lib/counter.dart"), dart, "Counter.increment")
+            .expect("should resolve Dart class method");
+        let method_slice = &dart[method.start_byte..method.end_byte];
+        assert!(
+            method_slice.contains("return x + 1;") && method_slice.trim_end().ends_with('}'),
+            "Dart class method span must include function_body, got: {:?}",
+            method_slice
         );
     }
 
