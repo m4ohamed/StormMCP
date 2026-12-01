@@ -488,16 +488,11 @@ impl EditJournal {
                 tx_id
             ));
         };
-        let prev = self.entries[pos].status;
         self.entries[pos].status = TxStatus::RollbackRequired;
         if let Err(e) = self.persist() {
-            self.entries[pos].status = prev;
-            self.health = JournalHealth::RecoveryRequired {
-                failed_transactions: vec![format!(
-                    "{}: failed to persist RollbackRequired ({})",
-                    tx_id, e
-                )],
-            };
+            // Keep `RollbackRequired` in memory so `undo(Some(tx_id))` / `recover_incomplete()`
+            // can still recover the entry once WAL storage is writable again (prevents deadlock).
+            self.refresh_recovery_health();
             return Err(e);
         }
         self.refresh_recovery_health();
@@ -610,11 +605,8 @@ impl EditJournal {
                 self.entries.insert(pos, removed);
                 self.refresh_recovery_health();
                 if matches!(self.health, JournalHealth::Healthy) {
-                    self.health = JournalHealth::RecoveryRequired {
-                        failed_transactions: vec![format!(
-                            "{}: failed to persist WAL discard ({})",
-                            tx_id, e
-                        )],
+                    self.health = JournalHealth::StorageFailure {
+                        reason: format!("WAL DISCARD PERSIST FAILED for '{}': {}", tx_id, e),
                     };
                 }
                 return Err(e);
@@ -956,15 +948,19 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     atomic_write_file_with_mode(target, data, existing_mode)
 }
 
+fn resolve_parent_dir(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn atomic_write_file_with_mode(
     target: &Path,
     data: &[u8],
     unix_mode: Option<u32>,
 ) -> std::io::Result<()> {
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = resolve_parent_dir(target);
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -2982,7 +2978,71 @@ mod tests {
     }
 
     #[test]
+    fn wal_01_mark_rollback_required_persist_failure_is_recoverable_and_discard_committed_sets_storage_failure() {
+        let dir = std::env::temp_dir().join("storm_v098_wal01_no_deadlock");
+        let _ = fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal_holder");
+        fs::create_dir_all(&wal_dir).unwrap();
+        let wal_path = wal_dir.join("wal.json");
+        let target = dir.join("a.rs");
+        let orig = "pub fn a() -> i32 { 1 }\n";
+        fs::write(&target, orig).unwrap();
+
+        let mut j = EditJournal::with_storage(wal_path);
+        let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let tx1 = j.prepare("storm_edit_tx", vec![snap]).unwrap();
+        fs::write(&target, "pub fn a() -> i32 { 2 }\n").unwrap();
+        j.commit(&tx1).unwrap();
+
+        // Block WAL so mark_rollback_required() fails to persist.
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+        assert!(j.mark_rollback_required(&tx1).is_err());
+        assert!(
+            matches!(j.health(), JournalHealth::RecoveryRequired { .. }),
+            "mark_rollback_required persist failure must lock health to RecoveryRequired: {:?}",
+            j.health()
+        );
+        assert!(!j.is_write_allowed());
+
+        // Restore WAL dir: tx1 must remain RollbackRequired in memory so targeted undo recovers cleanly.
+        fs::remove_file(&wal_dir).unwrap();
+        fs::create_dir_all(&wal_dir).unwrap();
+        let u = j.undo(Some(&tx1));
+        assert!(
+            u.undone,
+            "journal must recover cleanly without deadlocking after mark_rollback_required persist failure: {}",
+            u.message
+        );
+        assert_eq!(j.health(), &JournalHealth::Healthy);
+        assert_eq!(fs::read_to_string(&target).unwrap(), orig);
+
+        // Verify discard() persist failure on a Committed transaction transitions to StorageFailure
+        // rather than a deadlocked RecoveryRequired state.
+        let snap2 = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let tx2 = j.prepare("storm_edit_tx", vec![snap2]).unwrap();
+        j.commit(&tx2).unwrap();
+
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+        assert!(j.discard(&tx2).is_err());
+        assert!(
+            matches!(j.health(), JournalHealth::StorageFailure { .. }),
+            "discard persist failure on Committed tx must set StorageFailure: {:?}",
+            j.health()
+        );
+        assert!(!j.is_write_allowed());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fs_01_atomic_write_handles_bare_relative_filename() {
+        assert_eq!(Path::new("bare.txt").parent(), Some(Path::new("")));
+        assert_eq!(resolve_parent_dir(Path::new("bare.txt")), Path::new("."));
+        assert_eq!(resolve_parent_dir(Path::new("a/b.txt")), Path::new("a"));
+        assert_eq!(resolve_parent_dir(Path::new("")), Path::new("."));
+
         let dir = std::env::temp_dir().join("storm_v098_fs01_bare_rel");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
