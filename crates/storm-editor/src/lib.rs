@@ -162,13 +162,27 @@ pub struct UndoResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JournalHealth {
+    Healthy,
+    RecoveryRequired { failed_transactions: Vec<String> },
+    StorageFailure { reason: String },
+    Corrupted { reason: String },
+}
+
+impl Default for JournalHealth {
+    fn default() -> Self {
+        Self::Healthy
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EditJournal {
     entries: Vec<JournalEntry>,
     next_seq: u64,
     storage_path: Option<PathBuf>,
     pub last_recovery: RecoveryReport,
-    corrupted_error: Option<String>,
+    health: JournalHealth,
 }
 
 fn persistent_journal_base_dir() -> PathBuf {
@@ -210,9 +224,45 @@ impl EditJournal {
         Self::default()
     }
 
-    /// Returns the WAL corruption error message if loading the on-disk journal failed.
+    /// Returns the current health state of this WAL journal.
+    pub fn health(&self) -> &JournalHealth {
+        &self.health
+    }
+
+    /// Returns `true` only when the WAL is `Healthy` and safe for new write transactions.
+    pub fn is_write_allowed(&self) -> bool {
+        matches!(self.health, JournalHealth::Healthy)
+    }
+
+    /// Fail-closed write gate enforced by all mutating journal operations.
+    pub fn ensure_write_allowed(&self) -> Result<(), String> {
+        match &self.health {
+            JournalHealth::Healthy => Ok(()),
+            JournalHealth::RecoveryRequired {
+                failed_transactions,
+            } => Err(format!(
+                "WAL RECOVERY REQUIRED: {} unresolved transaction(s): {}. Refusing writes until recovery succeeds.",
+                failed_transactions.len(),
+                failed_transactions.join("; ")
+            )),
+            JournalHealth::StorageFailure { reason } => {
+                Err(format!("WAL STORAGE FAILURE: {}", reason))
+            }
+            JournalHealth::Corrupted { reason } => Err(format!("WAL CORRUPTED: {}", reason)),
+        }
+    }
+
+    /// Returns an error diagnostic if the journal is not `Healthy`.
     pub fn corruption_error(&self) -> Option<&str> {
-        self.corrupted_error.as_deref()
+        match &self.health {
+            JournalHealth::Healthy => None,
+            JournalHealth::Corrupted { reason } | JournalHealth::StorageFailure { reason } => {
+                Some(reason.as_str())
+            }
+            JournalHealth::RecoveryRequired {
+                failed_transactions,
+            } => failed_transactions.first().map(|s| s.as_str()),
+        }
     }
 
     /// Returns the on-disk WAL storage path, if this journal is disk-backed.
@@ -225,32 +275,36 @@ impl EditJournal {
     /// transactions left behind by an unexpected process crash. If an existing WAL file is
     /// corrupted or unreadable, enters fail-closed mode without overwriting the file.
     pub fn with_storage(storage_path: PathBuf) -> Self {
-        let (entries, next_seq, corrupted_error) = if storage_path.exists() {
+        let (entries, next_seq, health) = if storage_path.exists() {
             match fs::read(&storage_path) {
                 Ok(raw) => match serde_json::from_slice::<PersistedJournal>(&raw) {
-                    Ok(persisted) => (persisted.entries, persisted.next_seq, None),
+                    Ok(persisted) => (persisted.entries, persisted.next_seq, JournalHealth::Healthy),
                     Err(e) => (
                         Vec::new(),
                         0,
-                        Some(format!(
-                            "Corrupted WAL file '{}' ({}). Refusing writes to preserve the corrupted file; inspect or remove it before editing.",
-                            storage_path.display(),
-                            e
-                        )),
+                        JournalHealth::Corrupted {
+                            reason: format!(
+                                "Corrupted WAL file '{}' ({}). Refusing writes to preserve the corrupted file; inspect or remove it before editing.",
+                                storage_path.display(),
+                                e
+                            ),
+                        },
                     ),
                 },
                 Err(e) => (
                     Vec::new(),
                     0,
-                    Some(format!(
-                        "Unreadable WAL file '{}' ({}). Refusing writes to preserve journal integrity.",
-                        storage_path.display(),
-                        e
-                    )),
+                    JournalHealth::StorageFailure {
+                        reason: format!(
+                            "Unreadable WAL file '{}' ({}). Refusing writes to preserve journal integrity.",
+                            storage_path.display(),
+                            e
+                        ),
+                    },
                 ),
             }
         } else {
-            (Vec::new(), 0, None)
+            (Vec::new(), 0, JournalHealth::Healthy)
         };
 
         let mut journal = Self {
@@ -258,10 +312,10 @@ impl EditJournal {
             next_seq,
             storage_path: Some(storage_path),
             last_recovery: RecoveryReport::default(),
-            corrupted_error,
+            health,
         };
 
-        if let Some(ref err) = journal.corrupted_error {
+        if let Err(err) = journal.ensure_write_allowed() {
             eprintln!("[StormMCP] ERROR: {}", err);
             return journal;
         }
@@ -297,8 +351,10 @@ impl EditJournal {
     }
 
     fn persist(&self) -> Result<(), String> {
-        if let Some(ref err) = self.corrupted_error {
-            return Err(err.clone());
+        if let JournalHealth::Corrupted { reason } | JournalHealth::StorageFailure { reason } =
+            &self.health
+        {
+            return Err(reason.clone());
         }
         let Some(ref path) = self.storage_path else {
             return Ok(());
@@ -329,6 +385,28 @@ impl EditJournal {
         })
     }
 
+    fn refresh_recovery_health(&mut self) {
+        if matches!(
+            self.health,
+            JournalHealth::Corrupted { .. } | JournalHealth::StorageFailure { .. }
+        ) {
+            return;
+        }
+        let unresolved: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.status == TxStatus::RollbackRequired)
+            .map(|e| e.tx_id.clone())
+            .collect();
+        if unresolved.is_empty() {
+            self.health = JournalHealth::Healthy;
+        } else {
+            self.health = JournalHealth::RecoveryRequired {
+                failed_transactions: unresolved,
+            };
+        }
+    }
+
     fn evict_oldest_committed(&mut self) {
         while self.entries.len() > Self::MAX_ENTRIES {
             if let Some(pos) = self
@@ -344,15 +422,14 @@ impl EditJournal {
     }
 
     /// Write-Ahead Log phase 1: durably persists pre-edit snapshots in `Prepared` state
-    /// BEFORE any workspace file is modified. Fails closed if the WAL write fails.
+    /// BEFORE any workspace file is modified. Fails closed if journal health is not `Healthy`
+    /// or if the WAL write fails.
     pub fn prepare(
         &mut self,
         tool: impl Into<String>,
         snapshots: Vec<JournalFileSnapshot>,
     ) -> Result<String, String> {
-        if let Some(ref err) = self.corrupted_error {
-            return Err(err.clone());
-        }
+        self.ensure_write_allowed()?;
         self.next_seq += 1;
         let tx_id = format!("tx-{:04}", self.next_seq);
         self.entries.push(JournalEntry {
@@ -372,9 +449,7 @@ impl EditJournal {
     /// Write-Ahead Log phase 2: marks a prepared transaction `Committed` and flushes the WAL.
     /// Restores in-memory state if persisting the `Committed` transition fails.
     pub fn commit(&mut self, tx_id: &str) -> Result<(), String> {
-        if let Some(ref err) = self.corrupted_error {
-            return Err(err.clone());
-        }
+        self.ensure_write_allowed()?;
         if !self.entries.iter().any(|e| e.tx_id == tx_id) {
             return Err(format!("Transaction '{}' not found in WAL to commit.", tx_id));
         }
@@ -390,11 +465,14 @@ impl EditJournal {
         Ok(())
     }
 
-    /// Marks an incomplete transaction as `RollbackRequired` so startup recovery or `storm_undo`
-    /// can retry restoring pre-edit snapshots.
+    /// Marks an incomplete transaction as `RollbackRequired` so startup recovery or targeted
+    /// `storm_undo` can retry restoring pre-edit snapshots, and locks writes via `RecoveryRequired`.
     pub fn mark_rollback_required(&mut self, tx_id: &str) -> Result<(), String> {
-        if let Some(ref err) = self.corrupted_error {
-            return Err(err.clone());
+        if matches!(
+            self.health,
+            JournalHealth::Corrupted { .. } | JournalHealth::StorageFailure { .. }
+        ) {
+            return Err(self.ensure_write_allowed().unwrap_err());
         }
         let Some(pos) = self.entries.iter().position(|e| e.tx_id == tx_id) else {
             return Err(format!(
@@ -408,15 +486,19 @@ impl EditJournal {
             self.entries[pos].status = prev;
             return Err(e);
         }
+        self.refresh_recovery_health();
         Ok(())
     }
 
     /// Automatically rolls back any `Prepared` or `RollbackRequired` transactions left behind
-    /// by a crash or partial rollback failure. Fails closed (locking writes and retaining entries)
-    /// if persisting the post-recovery WAL state fails.
+    /// by a crash or partial rollback failure. Transitions health to `RecoveryRequired` if any
+    /// transaction fails to restore, or `StorageFailure` if persisting post-recovery WAL fails.
     pub fn recover_incomplete(&mut self) -> Result<RecoveryReport, String> {
-        if let Some(ref err) = self.corrupted_error {
-            return Err(err.clone());
+        if matches!(
+            self.health,
+            JournalHealth::Corrupted { .. } | JournalHealth::StorageFailure { .. }
+        ) {
+            return Err(self.ensure_write_allowed().unwrap_err());
         }
         let backup = self.entries.clone();
         let mut report = RecoveryReport::default();
@@ -455,14 +537,33 @@ impl EditJournal {
                     report.failed_transactions.len(),
                     e
                 );
-                self.corrupted_error = Some(msg.clone());
+                self.health = JournalHealth::StorageFailure {
+                    reason: msg.clone(),
+                };
                 return Err(msg);
             }
+        }
+
+        if !report.failed_transactions.is_empty() {
+            self.health = JournalHealth::RecoveryRequired {
+                failed_transactions: report.failed_transactions.clone(),
+            };
+        } else {
+            self.health = JournalHealth::Healthy;
         }
         Ok(report)
     }
 
-    pub fn record(&mut self, tool: impl Into<String>, snapshots: Vec<JournalFileSnapshot>) -> String {
+    /// Records a committed transaction directly (used in tests and fallback paths).
+    /// Fails closed if journal health is not `Healthy` or if persisting the WAL fails.
+    pub fn record(
+        &mut self,
+        tool: impl Into<String>,
+        snapshots: Vec<JournalFileSnapshot>,
+    ) -> Result<String, String> {
+        self.ensure_write_allowed()?;
+        let prev_entries = self.entries.clone();
+        let prev_seq = self.next_seq;
         self.next_seq += 1;
         let tx_id = format!("tx-{:04}", self.next_seq);
         self.entries.push(JournalEntry {
@@ -473,16 +574,21 @@ impl EditJournal {
         });
         self.evict_oldest_committed();
         if let Err(e) = self.persist() {
-            eprintln!("[StormMCP] Warning: {}", e);
+            self.entries = prev_entries;
+            self.next_seq = prev_seq;
+            return Err(format!("WAL RECORD FAILED: {}", e));
         }
-        tx_id
+        Ok(tx_id)
     }
 
     /// Removes a journal entry by `tx_id` once its rollback has fully succeeded.
     /// Fails closed (restoring the in-memory entry) if persisting the updated WAL fails.
     pub fn discard(&mut self, tx_id: &str) -> Result<bool, String> {
-        if let Some(ref err) = self.corrupted_error {
-            return Err(err.clone());
+        if matches!(
+            self.health,
+            JournalHealth::Corrupted { .. } | JournalHealth::StorageFailure { .. }
+        ) {
+            return Err(self.ensure_write_allowed().unwrap_err());
         }
         if let Some(pos) = self.entries.iter().position(|e| e.tx_id == tx_id) {
             let removed = self.entries.remove(pos);
@@ -490,6 +596,7 @@ impl EditJournal {
                 self.entries.insert(pos, removed);
                 return Err(e);
             }
+            self.refresh_recovery_health();
             Ok(true)
         } else {
             Ok(false)
@@ -497,13 +604,25 @@ impl EditJournal {
     }
 
     pub fn undo(&mut self, tx_id: Option<&str>) -> UndoResult {
-        if let Some(ref err) = self.corrupted_error {
+        if matches!(
+            self.health,
+            JournalHealth::Corrupted { .. } | JournalHealth::StorageFailure { .. }
+        ) {
             return UndoResult {
                 undone: false,
                 tx_id: tx_id.unwrap_or("").to_string(),
                 tool: String::new(),
                 files_restored: 0,
-                message: err.clone(),
+                message: self.ensure_write_allowed().unwrap_err(),
+            };
+        }
+        if matches!(self.health, JournalHealth::RecoveryRequired { .. }) && tx_id.is_none() {
+            return UndoResult {
+                undone: false,
+                tx_id: String::new(),
+                tool: String::new(),
+                files_restored: 0,
+                message: self.ensure_write_allowed().unwrap_err(),
             };
         }
         let idx = match tx_id {
@@ -533,6 +652,18 @@ impl EditJournal {
             }
         };
 
+        if matches!(self.health, JournalHealth::RecoveryRequired { .. })
+            && self.entries[idx].status != TxStatus::RollbackRequired
+        {
+            return UndoResult {
+                undone: false,
+                tx_id: self.entries[idx].tx_id.clone(),
+                tool: self.entries[idx].tool.clone(),
+                files_restored: 0,
+                message: self.ensure_write_allowed().unwrap_err(),
+            };
+        }
+
         match restore_files(&self.entries[idx].snapshots) {
             Ok(n) => {
                 let entry = self.entries.remove(idx);
@@ -551,6 +682,7 @@ impl EditJournal {
                         ),
                     };
                 }
+                self.refresh_recovery_health();
                 UndoResult {
                     undone: true,
                     tx_id: entry.tx_id.clone(),
@@ -816,6 +948,7 @@ fn atomic_write_file_with_mode(
             .create_new(true)
             .open(&tmp_path)?;
         f.write_all(data)?;
+        f.flush()?;
         f.sync_all()?;
         apply_unix_mode(&tmp_path, unix_mode)?;
         Ok(())
@@ -1837,10 +1970,12 @@ mod tests {
         fs::write(&f, orig).unwrap();
 
         let mut journal = EditJournal::new();
-        let tx = journal.record(
-            "storm_edit_tx",
-            vec![JournalFileSnapshot::present(f.clone(), orig.as_bytes())],
-        );
+        let tx = journal
+            .record(
+                "storm_edit_tx",
+                vec![JournalFileSnapshot::present(f.clone(), orig.as_bytes())],
+            )
+            .unwrap();
         fs::write(&f, "pub fn v() -> i32 { 99 }\n").unwrap();
 
         let undo = journal.undo(Some(&tx));
@@ -1860,10 +1995,12 @@ mod tests {
             .join("storm_nonexistent_dir_v041")
             .join("missing.rs");
         let mut journal = EditJournal::new();
-        let tx = journal.record(
-            "storm_edit_tx",
-            vec![JournalFileSnapshot::present(missing, b"fn x() {}\n".to_vec())],
-        );
+        let tx = journal
+            .record(
+                "storm_edit_tx",
+                vec![JournalFileSnapshot::present(missing, b"fn x() {}\n".to_vec())],
+            )
+            .unwrap();
 
         let fail1 = journal.undo(Some(&tx));
         assert!(!fail1.undone);
@@ -1909,8 +2046,8 @@ mod tests {
     #[test]
     fn journal_discard_removes_only_matching_transaction() {
         let mut journal = EditJournal::new();
-        let tx1 = journal.record("storm_edit_tx", Vec::new());
-        let tx2 = journal.record("storm_edit_tx", Vec::new());
+        let tx1 = journal.record("storm_edit_tx", Vec::new()).unwrap();
+        let tx2 = journal.record("storm_edit_tx", Vec::new()).unwrap();
 
         assert_eq!(journal.discard(&tx1), Ok(true));
         assert_eq!(journal.discard(&tx1), Ok(false));
@@ -1934,7 +2071,7 @@ mod tests {
         let (cr, cr_snaps) = apply_create_file(&f1, "pub fn created() -> i32 { 1 }\n", false, true, false);
         assert!(cr.committed);
         assert!(f1.exists());
-        let tx_create = journal.record("storm_create_file", cr_snaps);
+        let tx_create = journal.record("storm_create_file", cr_snaps).unwrap();
         let u1 = journal.undo(Some(&tx_create));
         assert!(u1.undone);
         assert!(!f1.exists(), "undo of create must delete the created file");
@@ -1945,7 +2082,7 @@ mod tests {
         let (rn, rn_snaps) = apply_rename_file(&f1, &f2, false, false);
         assert!(rn.committed);
         assert!(!f1.exists() && f2.exists());
-        let tx_rename = journal.record("storm_rename_file", rn_snaps);
+        let tx_rename = journal.record("storm_rename_file", rn_snaps).unwrap();
         let u2 = journal.undo(Some(&tx_rename));
         assert!(u2.undone);
         assert!(f1.exists() && !f2.exists(), "undo of rename must restore original path");
@@ -1954,7 +2091,7 @@ mod tests {
         let (dl, dl_snaps) = apply_delete_file(&f1, false);
         assert!(dl.committed);
         assert!(!f1.exists());
-        let tx_del = journal.record("storm_delete_file", dl_snaps);
+        let tx_del = journal.record("storm_delete_file", dl_snaps).unwrap();
         let u3 = journal.undo(Some(&tx_del));
         assert!(u3.undone);
         assert_eq!(fs::read_to_string(&f1).unwrap(), "pub fn moved() -> i32 { 2 }\n");
@@ -1992,7 +2129,7 @@ mod tests {
         let tx_id = {
             let mut j1 = EditJournal::with_storage(wal_path.clone());
             let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
-            let id = j1.record("storm_edit_tx", vec![snap]);
+            let id = j1.record("storm_edit_tx", vec![snap]).unwrap();
             fs::write(&target, "pub fn answer() -> i32 { 99 }\n").unwrap();
             id
         }; // j1 dropped -> simulates crash / server restart
@@ -2004,7 +2141,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), orig);
 
         // Next transaction sequence must continue after reloaded next_seq (no tx-0001 collision).
-        let next_tx = j2.record("storm_edit_tx", Vec::new());
+        let next_tx = j2.record("storm_edit_tx", Vec::new()).unwrap();
         assert_eq!(next_tx, "tx-0002");
 
         let _ = fs::remove_dir_all(&dir);
@@ -2023,7 +2160,7 @@ mod tests {
             apply_create_file(&deep_file, "pub fn hi() {}\n", false, true, false);
         assert!(cr.committed);
         assert!(deep_file.is_file());
-        let tx_cr = journal.record("storm_create_file", cr_snaps);
+        let tx_cr = journal.record("storm_create_file", cr_snaps).unwrap();
         let u_cr = journal.undo(Some(&tx_cr));
         assert!(u_cr.undone);
         assert!(!deep_file.exists());
@@ -2037,7 +2174,7 @@ mod tests {
         let (rn, rn_snaps) = apply_rename_file(&src_file, &dst_file, false, false);
         assert!(rn.committed);
         assert!(!src_file.exists() && dst_file.is_file());
-        let tx_rn = journal.record("storm_rename_file", rn_snaps);
+        let tx_rn = journal.record("storm_rename_file", rn_snaps).unwrap();
         let u_rn = journal.undo(Some(&tx_rn));
         assert!(u_rn.undone);
         assert!(src_file.is_file());
@@ -2068,7 +2205,7 @@ mod tests {
         let mut journal = EditJournal::new();
         let (del_res, del_snaps) = apply_delete_file(&script, false);
         assert!(del_res.committed);
-        let tx = journal.record("storm_delete_file", del_snaps);
+        let tx = journal.record("storm_delete_file", del_snaps).unwrap();
         let u = journal.undo(Some(&tx));
         assert!(u.undone);
         let mode_after_undo = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
@@ -2435,6 +2572,78 @@ mod tests {
             write_attempt.is_err(),
             "new writes must be refused after WAL RECOVERY PERSIST FAILED"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_recovery_locks_writes_across_restarts_until_resolved() {
+        let dir = std::env::temp_dir().join("storm_v097_recovery_lock_cycle");
+        let _ = fs::remove_dir_all(&dir);
+        let nested = dir.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let wal_path = dir.join("wal.json");
+        let target = nested.join("app.rs");
+        let orig = "pub fn a() -> i32 { 1 }\n";
+        fs::write(&target, orig).unwrap();
+
+        // Prepare a transaction, then delete the parent dir to force recovery failure.
+        {
+            let mut j = EditJournal::with_storage(wal_path.clone());
+            let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+            let _tx = j.prepare("storm_edit_tx", vec![snap]).unwrap();
+            fs::remove_dir_all(&nested).unwrap();
+        }
+
+        // Restart #1: recovery fails -> JournalHealth::RecoveryRequired locks all writes & normal undo.
+        {
+            let mut j = EditJournal::with_storage(wal_path.clone());
+            assert!(matches!(j.health(), JournalHealth::RecoveryRequired { .. }));
+            assert!(!j.is_write_allowed());
+            assert!(j.prepare("storm_edit_tx", Vec::new()).is_err());
+            assert!(j.record("storm_edit_tx", Vec::new()).is_err());
+            assert!(!j.undo(None).undone);
+        }
+
+        // Restart #2 (fault still present): lock MUST persist across restarts.
+        {
+            let mut j = EditJournal::with_storage(wal_path.clone());
+            assert!(matches!(j.health(), JournalHealth::RecoveryRequired { .. }));
+            assert!(!j.is_write_allowed());
+            assert!(j.prepare("storm_edit_tx", Vec::new()).is_err());
+        }
+
+        // Fix the underlying fault, then Restart #3: recovery succeeds and unlocks to Healthy!
+        fs::create_dir_all(&nested).unwrap();
+        {
+            let mut j = EditJournal::with_storage(wal_path.clone());
+            assert_eq!(j.last_recovery.recovered_transactions, 1);
+            assert!(j.last_recovery.failed_transactions.is_empty());
+            assert_eq!(j.health(), &JournalHealth::Healthy);
+            assert!(j.is_write_allowed());
+            assert_eq!(fs::read_to_string(&target).unwrap(), orig);
+            let tx_ok = j.prepare("storm_edit_tx", Vec::new()).unwrap();
+            j.commit(&tx_ok).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_fails_closed_when_wal_unwritable_and_restores_memory() {
+        let dir = std::env::temp_dir().join("storm_v097_record_fail_closed");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "not a dir").unwrap();
+        let impossible_wal = blocker.join("wal.json");
+
+        let mut j = EditJournal::with_storage(impossible_wal);
+        let err = j
+            .record("storm_edit_tx", Vec::new())
+            .expect_err("record must fail closed when WAL persist fails");
+        assert!(err.contains("WAL RECORD FAILED"), "{}", err);
+        assert!(!j.undo(None).undone);
 
         let _ = fs::remove_dir_all(&dir);
     }

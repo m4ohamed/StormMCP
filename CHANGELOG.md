@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.7] - 2026-11-30
+- **Unified `JournalHealth` State Machine & Write Gate (`storm-editor`, `storm-server`):** Added `JournalHealth::{Healthy, RecoveryRequired, StorageFailure, Corrupted}` with `health()`, `is_write_allowed()`, and `ensure_write_allowed()` enforced directly inside `EditJournal`. Any unresolved `RollbackRequired` transaction left after `recover_incomplete()` now locks the workspace in `JournalHealth::RecoveryRequired` across restarts, blocking new `prepare()`, `record()`, and normal `undo(None)` calls until recovery succeeds and transitions health back to `Healthy`.
+- **Zero-Silent-Failure `record()` & Explicit `flush()` (`storm-editor`, `storm-server`):** Upgraded `EditJournal::record()` to return `Result<String, String>` (enforcing `ensure_write_allowed()` and rolling back in-memory state if `persist()` fails) and added an explicit `f.flush()?` before `f.sync_all()?` in `atomic_write_file_with_mode()`.
+- **Full Lock/Restart/Recovery Tests (`storm-editor`):** Added unit tests verifying that `RecoveryRequired` persists across multiple restarts while a fault remains, refuses writes and normal undo, automatically unlocks to `Healthy` once the fault is resolved, and that `record()` fails closed when WAL storage is unwritable.
+
 ## [0.9.6] - 2026-11-30
 - **Flutter Semantic Gate Preset (`flutter_analyze` — `storm-server`):** Added the `flutter_analyze` preset (`flutter analyze --no-fatal-infos --no-fatal-warnings`) to `preset_command()` and all MCP tool schemas (`protocol.rs`), and upgraded `detect_check_preset()` to automatically select `flutter_analyze` when `pubspec.yaml` declares `sdk: flutter` (falling back to `dart_analyze` for pure Dart packages). Covered by a new unit test.
 
