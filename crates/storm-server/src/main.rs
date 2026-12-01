@@ -448,7 +448,7 @@ fn is_flutter_pubspec(pubspec_path: &Path) -> bool {
         let Some((key, val)) = without_comment.split_once(':') else {
             return false;
         };
-        key.trim() == "sdk" && val.trim() == "flutter"
+        key.trim() == "sdk" && val.trim().trim_matches(|c| c == '"' || c == '\'') == "flutter"
     })
 }
 
@@ -2130,6 +2130,22 @@ mod tests {
         )
         .unwrap();
         assert!(is_flutter_pubspec(&inline_comment));
+
+        let double_quoted = tmp.join("double_quoted.yaml");
+        fs::write(
+            &double_quoted,
+            "name: app\ndependencies:\n  flutter:\n    sdk: \"flutter\"\n",
+        )
+        .unwrap();
+        assert!(is_flutter_pubspec(&double_quoted));
+
+        let single_quoted = tmp.join("single_quoted.yaml");
+        fs::write(
+            &single_quoted,
+            "name: app\ndependencies:\n  flutter:\n    sdk: 'flutter' # comment\n",
+        )
+        .unwrap();
+        assert!(is_flutter_pubspec(&single_quoted));
 
         let commented_out = tmp.join("commented.yaml");
         fs::write(
