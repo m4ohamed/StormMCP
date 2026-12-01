@@ -44,6 +44,17 @@ fn kill_process_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Captures up to `max_bytes` from `reader` and drains any remaining output into
+/// `io::sink()` so child processes do not receive `SIGPIPE` when output exceeds the cap.
+fn read_bounded_and_drain<R: Read>(reader: R, max_bytes: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take(max_bytes);
+    let _ = limited.read_to_end(&mut buf);
+    let mut rest = limited.into_inner();
+    let _ = io::copy(&mut rest, &mut io::sink());
+    buf
+}
+
 pub fn run_command_with_timeout(
     program: &str,
     args: &[&str],
@@ -67,18 +78,14 @@ pub fn run_command_with_timeout(
     let stderr_pipe = child.stderr.take();
 
     let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout_pipe {
-            let _ = s.take(MAX_STREAM_CAPTURE_BYTES).read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .map(|s| read_bounded_and_drain(s, MAX_STREAM_CAPTURE_BYTES))
+            .unwrap_or_default()
     });
     let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stderr_pipe {
-            let _ = s.take(MAX_STREAM_CAPTURE_BYTES).read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .map(|s| read_bounded_and_drain(s, MAX_STREAM_CAPTURE_BYTES))
+            .unwrap_or_default()
     });
 
     let start = Instant::now();
@@ -135,5 +142,14 @@ mod tests {
             "process tree kill hung for {:?}; grandchild likely survived",
             elapsed
         );
+    }
+
+    #[test]
+    fn read_bounded_and_drain_caps_capture_and_drains_remainder() {
+        let payload = vec![b'a'; 2048];
+        let mut cursor = io::Cursor::new(payload);
+        let captured = read_bounded_and_drain(&mut cursor, 512);
+        assert_eq!(captured.len(), 512);
+        assert_eq!(cursor.position(), 2048);
     }
 }

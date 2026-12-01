@@ -198,4 +198,82 @@ mod tests {
         assert!(packed.contains(&"src/auth.rs"));
         assert!(!packed.contains(&"src/unrelated_noise.rs"));
     }
+
+    #[test]
+    fn pack_context_multi_seed_deduplicates_repeated_seeds() {
+        let mut adj = HashMap::new();
+        adj.insert("src/a.rs".into(), vec!["src/b.rs".into()]);
+        adj.insert("src/b.rs".into(), vec![]);
+
+        let g = CodeGraph::from_adjacency(&adj);
+        let mut items = HashMap::new();
+        items.insert(
+            "src/a.rs".into(),
+            ContextItemInput {
+                file: "src/a.rs".into(),
+                full_content: "pub fn a() {}".into(),
+                compact_signatures: "pub fn a()".into(),
+            },
+        );
+        items.insert(
+            "src/b.rs".into(),
+            ContextItemInput {
+                file: "src/b.rs".into(),
+                full_content: "pub fn b() {}".into(),
+                compact_signatures: "pub fn b()".into(),
+            },
+        );
+        let dup_seeds = vec!["src/a.rs".to_string(), "src/a.rs".to_string()];
+        let pack = g.pack_context_multi_seed(&dup_seeds, &items, 4000);
+        let a_count = pack.slices.iter().filter(|s| s.file == "src/a.rs").count();
+        assert_eq!(a_count, 1, "duplicate seeds must not be packed twice");
+        assert_eq!(pack.seed_file, "src/a.rs");
+    }
+
+    #[test]
+    fn personalized_pagerank_out_of_bounds_seed_matches_global_pagerank() {
+        let mut adj = HashMap::new();
+        adj.insert("a.rs".into(), vec!["b.rs".into()]);
+        adj.insert("b.rs".into(), vec!["c.rs".into()]);
+        adj.insert("c.rs".into(), vec![]);
+
+        let g = CodeGraph::from_adjacency(&adj);
+        let global = g.pagerank(0.85, 100, 1e-9);
+        let oob = g.personalized_pagerank(Some(999), 0.85, 100, 1e-9);
+        assert_eq!(global.len(), oob.len());
+        for (a, b) in global.iter().zip(oob.iter()) {
+            assert!((a - b).abs() < 1e-9, "global={global:?} oob={oob:?}");
+        }
+    }
+
+    #[test]
+    fn katz_centrality_scores_remain_finite_and_clones_skip_empty_docs() {
+        let mut adj = HashMap::new();
+        adj.insert("a.rs".into(), vec!["b.rs".into()]);
+        adj.insert("b.rs".into(), vec!["a.rs".into()]);
+        let g = CodeGraph::from_adjacency(&adj);
+        let katz = g.katz_centrality(80, 1e-7);
+        assert!(katz.spectral_radius.is_finite());
+        assert!(katz.attenuation_beta.is_finite());
+        assert!(katz
+            .highest_blast_risk_files
+            .iter()
+            .all(|n| n.score.is_finite()));
+
+        let docs = vec![
+            ("empty.rs".to_string(), "   ".to_string()),
+            (
+                "copy1.rs".to_string(),
+                "pub fn compute_total(values: &[i32]) -> i32 { values.iter().sum() }".to_string(),
+            ),
+            (
+                "copy2.rs".to_string(),
+                "pub fn compute_total(values: &[i32]) -> i32 { values.iter().sum() }".to_string(),
+            ),
+        ];
+        let clones = detect_jl_semantic_clones(&docs, 64, 0.9, 10);
+        assert_eq!(clones.clone_pairs.len(), 1);
+        assert_eq!(clones.clone_pairs[0].file_a, "copy1.rs");
+        assert_eq!(clones.clone_pairs[0].file_b, "copy2.rs");
+    }
 }

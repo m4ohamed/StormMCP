@@ -117,7 +117,8 @@ impl CodeGraph {
 
     pub fn katz_centrality(&self, max_iters: usize, tol: f64) -> KatzRiskReport {
         let n = self.nodes.len();
-        let rho = self.estimate_spectral_radius(80);
+        let raw_rho = self.estimate_spectral_radius(80);
+        let rho = if raw_rho.is_finite() { raw_rho } else { 0.0 };
         let beta = 0.85 / rho.max(1.0);
 
         if n == 0 {
@@ -139,7 +140,13 @@ impl CodeGraph {
                 let incoming_influence: f64 = ins.iter().map(|&u| 1.0 + c[u]).sum();
                 next[v] = beta * incoming_influence;
             }
+            if next.iter().any(|x| !x.is_finite()) {
+                break;
+            }
             let diff = l2_distance(&c, &next);
+            if !diff.is_finite() {
+                break;
+            }
             c.copy_from_slice(&next);
             if diff < tol {
                 break;
@@ -152,7 +159,7 @@ impl CodeGraph {
             .enumerate()
             .map(|(i, f)| RankedNode {
                 file: f.clone(),
-                score: round4(c[i]),
+                score: if c[i].is_finite() { round4(c[i]) } else { 0.0 },
             })
             .collect();
         ranked.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));

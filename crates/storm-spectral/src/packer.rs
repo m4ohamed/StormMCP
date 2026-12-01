@@ -44,7 +44,13 @@ impl CodeGraph {
         items: &HashMap<String, ContextItemInput>,
         budget_tokens: usize,
     ) -> ContextPackReport {
-        let seed_set: HashSet<&str> = seed_files.iter().map(|s| s.as_str()).collect();
+        let mut unique_seeds: Vec<&String> = Vec::with_capacity(seed_files.len());
+        let mut seed_set: HashSet<&str> = HashSet::with_capacity(seed_files.len());
+        for sf in seed_files {
+            if seed_set.insert(sf.as_str()) {
+                unique_seeds.push(sf);
+            }
+        }
         let seed_indices: Vec<usize> = self
             .nodes
             .iter()
@@ -66,7 +72,10 @@ impl CodeGraph {
         let mut used_tokens = 0usize;
         let mut included: HashSet<String> = HashSet::new();
 
-        for sf in seed_files {
+        for &sf in &unique_seeds {
+            if included.contains(sf) {
+                continue;
+            }
             if used_tokens >= budget_tokens {
                 break;
             }
@@ -157,8 +166,9 @@ impl CodeGraph {
             });
         }
 
+        let seed_label: Vec<&str> = unique_seeds.iter().map(|s| s.as_str()).collect();
         ContextPackReport {
-            seed_file: seed_files.join(", "),
+            seed_file: seed_label.join(", "),
             budget_tokens,
             used_tokens,
             files_included: slices.len(),
