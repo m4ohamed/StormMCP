@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -45,7 +45,7 @@ jobs:
         run: cargo test --workspace --verbose
 
       - name: Run Clippy static analysis
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build release binary
         run: cargo build --release --bin storm-mcp
@@ -68,6 +68,8 @@ jobs:
     needs: test-and-build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Download all release binaries
