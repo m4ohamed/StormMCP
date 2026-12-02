@@ -694,7 +694,7 @@ fn handle_list_files(args: &Value, index: &WorkspaceIndex) -> Value {
     builder
         .standard_filters(true)
         .hidden(!include_hidden)
-        .filter_entry(|entry| entry.file_name() != ".git");
+        .filter_entry(|entry| entry.file_name().to_str() != Some(".git"));
     if let Some(depth) = max_depth {
         builder.max_depth(Some(depth));
     }
@@ -751,7 +751,7 @@ fn handle_git_status(args: &Value, index: &WorkspaceIndex) -> Value {
 
     let git_out = match run_command_with_timeout(
         "git",
-        &["status", "--porcelain"],
+        &["status", "--porcelain", "-uall"],
         &index.canonical_root,
         Duration::from_secs(15),
     ) {
