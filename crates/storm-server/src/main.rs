@@ -1045,7 +1045,7 @@ fn validate_xml_well_formed(source: &str, require_plist_root: bool) -> Vec<Value
             }
             advance(&mut i, &mut line, &mut col, 1);
             match stack.pop() {
-                Some((open_name, open_line, _)) if open_name == close_name => {}
+                Some((open_name, _, _)) if open_name == close_name => {}
                 Some((open_name, open_line, _)) => {
                     errors.push(json!({
                         "kind": "XML_MISMATCHED_TAG",
