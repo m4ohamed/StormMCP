@@ -165,18 +165,13 @@ pub struct UndoResult {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum JournalHealth {
+    #[default]
     Healthy,
     RecoveryRequired { failed_transactions: Vec<String> },
     StorageFailure { reason: String },
     Corrupted { reason: String },
-}
-
-impl Default for JournalHealth {
-    fn default() -> Self {
-        Self::Healthy
-    }
 }
 
 #[derive(Debug, Default)]
@@ -1059,8 +1054,6 @@ pub fn apply_transactional_batch(
         path: PathBuf,
         original: String,
         candidate: String,
-        lines_before: usize,
-        lines_after: usize,
     }
 
     let mut prepared: Vec<PreparedEdit> = Vec::with_capacity(edits.len());
@@ -1199,8 +1192,6 @@ pub fn apply_transactional_batch(
             path: item.path.clone(),
             original,
             candidate,
-            lines_before,
-            lines_after,
         });
         results.push(TxEditResult {
             committed: false,
@@ -2441,7 +2432,7 @@ mod tests {
         );
         assert!(res.is_err(), "prepare must fail closed when WAL cannot be persisted");
         assert!(
-            journal.undo(None).undone == false,
+            !journal.undo(None).undone,
             "failed prepare must not leave ghost entries in memory"
         );
 
