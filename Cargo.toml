@@ -13,7 +13,6 @@ edition = "2021"
 rust-version = "1.80"
 license = "MIT"
 repository = "https://github.com/m4ohamed/StormMCP"
-homepage = "https://github.com/m4ohamed/StormMCP"
 keywords = ["mcp", "tree-sitter", "ai-agents", "ast", "code-analysis"]
 categories = ["development-tools", "command-line-utilities"]
 

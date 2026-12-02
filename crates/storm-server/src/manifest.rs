@@ -196,10 +196,8 @@ pub fn parse_cargo_toml(rel_path: &str, content: &str) -> ProjectManifest {
                         format!("{}, {}", v, dep.spec)
                     };
                 }
-                "workspace" if val == "true" => {
-                    if dep.spec.is_empty() {
-                        dep.spec = "workspace".to_string();
-                    }
+                "workspace" if val == "true" && dep.spec.is_empty() => {
+                    dep.spec = "workspace".to_string();
                 }
                 _ => {}
             }
