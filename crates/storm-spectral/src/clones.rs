@@ -73,13 +73,15 @@ pub fn detect_jl_semantic_clones(
         sketches.push(vec_d);
     }
 
+    let non_zero: Vec<bool> = sketches.iter().map(|s| l2_norm(s) >= 1e-9).collect();
+
     let mut pairs = Vec::new();
     for i in 0..n {
-        if l2_norm(&sketches[i]) < 1e-9 {
+        if !non_zero[i] {
             continue;
         }
         for j in (i + 1)..n {
-            if l2_norm(&sketches[j]) < 1e-9 {
+            if !non_zero[j] {
                 continue;
             }
             let sim = dot(&sketches[i], &sketches[j]).clamp(-1.0, 1.0);

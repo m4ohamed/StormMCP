@@ -57,6 +57,12 @@ pub fn tool_definitions() -> Value {
         "idempotentHint": true,
         "openWorldHint": false
     });
+    let exec_check = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+    });
 
     json!({
         "tools": [
@@ -337,7 +343,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "storm_run_check",
-                "annotations": ro_local,
+                "annotations": exec_check,
                 "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `flutter`, `dart`, `tsc`, `pytest`, `dotnet`, `go`, `mvn`, `gradle`) with 1 MiB output bounds.",
                 "inputSchema": {
                     "type": "object",

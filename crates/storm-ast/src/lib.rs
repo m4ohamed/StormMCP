@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
+
+const MAX_AST_WALK_DEPTH: usize = 256;
+
+thread_local! {
+    static THREAD_PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SupportedLang {
@@ -116,103 +123,108 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
         };
     };
 
-    let mut parser = Parser::new();
-    if let Err(err) = parser.set_language(&ts_lang) {
-        return ParsedFile {
-            language: lang,
-            symbols: Vec::new(),
-            imports: Vec::new(),
-            syntax_errors: vec![SyntaxIssue {
-                kind: "LANGUAGE_ABI_ERROR".to_string(),
-                line: 1,
-                column: 1,
-                snippet: err.to_string(),
-            }],
-        };
-    }
-
-    // Unity `.shader` (ShaderLab) files embed HLSL/CG code inside HLSLPROGRAM/CGPROGRAM
-    // blocks. Parse each embedded block with accurate line and byte offsets so outer
-    // ShaderLab directives do not produce false HLSL syntax errors.
-    if lang == SupportedLang::Hlsl
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("shader"))
-            .unwrap_or(false)
-    {
-        let blocks = extract_shaderlab_hlsl_blocks(source);
-        if !blocks.is_empty() {
-            let mut symbols = Vec::new();
-            let mut imports = Vec::new();
-            let mut syntax_errors = Vec::new();
-            for (byte_offset, line_offset, slice) in blocks {
-                if let Some(tree) = parser.parse(slice, None) {
-                    let mut scope_stack = Vec::new();
-                    let mut block_syms = Vec::new();
-                    let mut block_errs = Vec::new();
-                    walk_node(
-                        tree.root_node(),
-                        slice.as_bytes(),
-                        lang,
-                        &mut scope_stack,
-                        &mut block_syms,
-                        &mut imports,
-                        &mut block_errs,
-                    );
-                    for mut sym in block_syms {
-                        sym.start_line += line_offset;
-                        sym.end_line += line_offset;
-                        sym.start_byte += byte_offset;
-                        sym.end_byte += byte_offset;
-                        symbols.push(sym);
-                    }
-                    for mut err in block_errs {
-                        err.line += line_offset;
-                        syntax_errors.push(err);
-                    }
-                }
-            }
+    THREAD_PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        parser.reset();
+        if let Err(err) = parser.set_language(&ts_lang) {
             return ParsedFile {
                 language: lang,
-                symbols,
-                imports,
-                syntax_errors,
+                symbols: Vec::new(),
+                imports: Vec::new(),
+                syntax_errors: vec![SyntaxIssue {
+                    kind: "LANGUAGE_ABI_ERROR".to_string(),
+                    line: 1,
+                    column: 1,
+                    snippet: err.to_string(),
+                }],
             };
         }
-    }
 
-    let Some(tree) = parser.parse(source, None) else {
-        return ParsedFile {
-            language: lang,
-            symbols: Vec::new(),
-            imports: Vec::new(),
-            syntax_errors: Vec::new(),
+        // Unity `.shader` (ShaderLab) files embed HLSL/CG code inside HLSLPROGRAM/CGPROGRAM
+        // blocks. Parse each embedded block with accurate line and byte offsets so outer
+        // ShaderLab directives do not produce false HLSL syntax errors.
+        if lang == SupportedLang::Hlsl
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("shader"))
+                .unwrap_or(false)
+        {
+            let blocks = extract_shaderlab_hlsl_blocks(source);
+            if !blocks.is_empty() {
+                let mut symbols = Vec::new();
+                let mut imports = Vec::new();
+                let mut syntax_errors = Vec::new();
+                for (byte_offset, line_offset, slice) in blocks {
+                    if let Some(tree) = parser.parse(slice, None) {
+                        let mut scope_stack = Vec::new();
+                        let mut block_syms = Vec::new();
+                        let mut block_errs = Vec::new();
+                        walk_node(
+                            tree.root_node(),
+                            slice.as_bytes(),
+                            lang,
+                            &mut scope_stack,
+                            &mut block_syms,
+                            &mut imports,
+                            &mut block_errs,
+                            0,
+                        );
+                        for mut sym in block_syms {
+                            sym.start_line += line_offset;
+                            sym.end_line += line_offset;
+                            sym.start_byte += byte_offset;
+                            sym.end_byte += byte_offset;
+                            symbols.push(sym);
+                        }
+                        for mut err in block_errs {
+                            err.line += line_offset;
+                            syntax_errors.push(err);
+                        }
+                    }
+                }
+                return ParsedFile {
+                    language: lang,
+                    symbols,
+                    imports,
+                    syntax_errors,
+                };
+            }
+        }
+
+        let Some(tree) = parser.parse(source, None) else {
+            return ParsedFile {
+                language: lang,
+                symbols: Vec::new(),
+                imports: Vec::new(),
+                syntax_errors: Vec::new(),
+            };
         };
-    };
 
-    let bytes = source.as_bytes();
-    let mut symbols = Vec::new();
-    let mut imports = Vec::new();
-    let mut syntax_errors = Vec::new();
-    let mut scope_stack = Vec::new();
+        let bytes = source.as_bytes();
+        let mut symbols = Vec::new();
+        let mut imports = Vec::new();
+        let mut syntax_errors = Vec::new();
+        let mut scope_stack = Vec::new();
 
-    walk_node(
-        tree.root_node(),
-        bytes,
-        lang,
-        &mut scope_stack,
-        &mut symbols,
-        &mut imports,
-        &mut syntax_errors,
-    );
+        walk_node(
+            tree.root_node(),
+            bytes,
+            lang,
+            &mut scope_stack,
+            &mut symbols,
+            &mut imports,
+            &mut syntax_errors,
+            0,
+        );
 
-    ParsedFile {
-        language: lang,
-        symbols,
-        imports,
-        syntax_errors,
-    }
+        ParsedFile {
+            language: lang,
+            symbols,
+            imports,
+            syntax_errors,
+        }
+    })
 }
 
 /// Extracts `(byte_offset, zero_based_line_offset, slice)` for embedded HLSL/CG blocks
@@ -221,10 +233,9 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
 fn extract_shaderlab_hlsl_blocks(source: &str) -> Vec<(usize, usize, &str)> {
     let mut blocks = Vec::new();
     let mut offset = 0usize;
-    let mut line_idx = 0usize;
     let mut active_start: Option<(usize, usize, &'static str)> = None;
 
-    for raw_line in source.split_inclusive('\n') {
+    for (line_idx, raw_line) in source.split_inclusive('\n').enumerate() {
         let trimmed = raw_line.trim();
         let next_offset = offset + raw_line.len();
         if let Some((start_byte, start_line, end_marker)) = active_start {
@@ -240,7 +251,6 @@ fn extract_shaderlab_hlsl_blocks(source: &str) -> Vec<(usize, usize, &str)> {
             active_start = Some((next_offset, line_idx + 1, "ENDCG"));
         }
         offset = next_offset;
-        line_idx += 1;
     }
 
     blocks
@@ -459,6 +469,7 @@ fn find_first_type_identifier(node: Node, bytes: &[u8], depth: usize) -> Option<
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_node(
     node: Node,
     bytes: &[u8],
@@ -467,7 +478,11 @@ fn walk_node(
     symbols: &mut Vec<AstSymbol>,
     imports: &mut Vec<String>,
     errors: &mut Vec<SyntaxIssue>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_WALK_DEPTH {
+        return;
+    }
     let kind = node.kind();
 
     if node.is_error() || node.is_missing() {
@@ -611,14 +626,31 @@ fn walk_node(
             format!("{}{}{}", scope_stack.join(sep), sep, name)
         };
         let signature = extract_structural_signature(node, bytes);
+        let (end_line, end_byte) = if lang == SupportedLang::Dart && kind == "function_signature" {
+            let body_node = node
+                .next_named_sibling()
+                .filter(|s| s.kind() == "function_body")
+                .or_else(|| {
+                    node.parent()
+                        .filter(|p| p.kind() == "method_signature")
+                        .and_then(|p| p.next_named_sibling())
+                        .filter(|s| s.kind() == "function_body")
+                });
+            match body_node {
+                Some(body) => (body.end_position().row + 1, body.end_byte()),
+                None => (node.end_position().row + 1, node.end_byte()),
+            }
+        } else {
+            (node.end_position().row + 1, node.end_byte())
+        };
         symbols.push(AstSymbol {
             name,
             qualified_name,
             kind: skind.to_string(),
             start_line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
+            end_line,
             start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
+            end_byte,
             signature,
         });
     }
@@ -630,7 +662,16 @@ fn walk_node(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_node(child, bytes, lang, scope_stack, symbols, imports, errors);
+        walk_node(
+            child,
+            bytes,
+            lang,
+            scope_stack,
+            symbols,
+            imports,
+            errors,
+            depth + 1,
+        );
     }
 
     if pushed_scope.is_some() {
@@ -1168,5 +1209,43 @@ func (s *Server) Start() error {
             .unwrap();
         assert_eq!(vert.start_line, 12);
         assert!(shader[vert.start_byte..vert.end_byte].contains("return input.positionOS;"));
+    }
+
+    #[test]
+    fn dart_function_signature_span_includes_sibling_function_body() {
+        let dart = "int add(int a, int b) {\n  return a + b;\n}\n\nclass Counter {\n  int increment(int x) {\n    return x + 1;\n  }\n}\n";
+        let top_fn = find_unique_symbol(Path::new("lib/counter.dart"), dart, "add")
+            .expect("should resolve top-level Dart function");
+        let top_slice = &dart[top_fn.start_byte..top_fn.end_byte];
+        assert!(
+            top_slice.contains("return a + b;") && top_slice.trim_end().ends_with('}'),
+            "Top-level Dart function span must include function_body, got: {:?}",
+            top_slice
+        );
+
+        let method = find_unique_symbol(Path::new("lib/counter.dart"), dart, "Counter.increment")
+            .expect("should resolve Dart class method");
+        let method_slice = &dart[method.start_byte..method.end_byte];
+        assert!(
+            method_slice.contains("return x + 1;") && method_slice.trim_end().ends_with('}'),
+            "Dart class method span must include function_body, got: {:?}",
+            method_slice
+        );
+    }
+
+    #[test]
+    fn walk_node_handles_deeply_nested_ast_without_stack_overflow() {
+        let mut src = String::from("fn deep() -> i32 { ");
+        for _ in 0..400 {
+            src.push('(');
+        }
+        src.push('1');
+        for _ in 0..400 {
+            src.push(')');
+        }
+        src.push_str(" }\n");
+        let parsed = parse_source(Path::new("src/deep.rs"), &src);
+        assert_eq!(parsed.language, SupportedLang::Rust);
+        assert!(parsed.symbols.iter().any(|s| s.name == "deep"));
     }
 }

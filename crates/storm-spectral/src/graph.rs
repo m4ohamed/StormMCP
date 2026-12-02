@@ -83,7 +83,7 @@ impl CodeGraph {
         let mut r = teleport.clone();
         let mut next = vec![0.0; n];
 
-        let walk_adj: Vec<Vec<usize>> = if seed_idx.is_some() {
+        let walk_adj: Vec<Vec<usize>> = if matches!(seed_idx, Some(s) if s < n) {
             (0..n)
                 .map(|u| {
                     let mut set: HashSet<usize> = HashSet::new();

@@ -41,6 +41,7 @@ trait CommitOutcome: Serialize {
     fn is_rolled_back(&self) -> bool;
     fn is_partial_rollback(&self) -> bool;
     fn append_gate_passed(&mut self, preset: &str);
+    fn append_error_note(&mut self, note: &str);
     fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool);
     fn set_tx_id(&mut self, tx_id: String);
 }
@@ -66,6 +67,10 @@ impl CommitOutcome for TxEditResult {
 
     fn append_gate_passed(&mut self, preset: &str) {
         self.message = format!("{} Semantic gate '{}' passed.", self.message, preset);
+    }
+
+    fn append_error_note(&mut self, note: &str) {
+        self.message = format!("{} {}", self.message, note);
     }
 
     fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool) {
@@ -100,6 +105,10 @@ impl CommitOutcome for BatchTxResult {
 
     fn append_gate_passed(&mut self, preset: &str) {
         self.message = format!("{} Semantic gate '{}' passed.", self.message, preset);
+    }
+
+    fn append_error_note(&mut self, note: &str) {
+        self.message = format!("{} {}", self.message, note);
     }
 
     fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool) {
@@ -146,6 +155,7 @@ fn prepare_wal_tx(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_edit_tx<T: CommitOutcome>(
     tool_name: &str,
     mut res: T,
@@ -167,12 +177,39 @@ fn finalize_edit_tx<T: CommitOutcome>(
     if !res.is_committed() {
         if res.is_partial_rollback() {
             if let Some(id) = prepared_tx_id {
-                let _ = journal.mark_rollback_required(&id);
+                if let Err(wal_err) = journal.mark_rollback_required(&id) {
+                    eprintln!(
+                        "[StormMCP] ERROR: failed to mark WAL entry '{}' as rollback_required: {}",
+                        id, wal_err
+                    );
+                    res.append_error_note(&format!(
+                        "WAL MARK_ROLLBACK_REQUIRED FAILED for '{}': {}",
+                        id, wal_err
+                    ));
+                }
                 res.set_tx_id(id);
             } else if !snapshots.is_empty() {
-                if let Ok(id) = journal.record(tool_name, snapshots) {
-                    let _ = journal.mark_rollback_required(&id);
-                    res.set_tx_id(id);
+                match journal.record(tool_name, snapshots) {
+                    Ok(id) => {
+                        if let Err(wal_err) = journal.mark_rollback_required(&id) {
+                            eprintln!(
+                                "[StormMCP] ERROR: failed to mark WAL entry '{}' as rollback_required: {}",
+                                id, wal_err
+                            );
+                            res.append_error_note(&format!(
+                                "WAL MARK_ROLLBACK_REQUIRED FAILED for '{}': {}",
+                                id, wal_err
+                            ));
+                        }
+                        res.set_tx_id(id);
+                    }
+                    Err(wal_err) => {
+                        eprintln!(
+                            "[StormMCP] ERROR: failed to record partial rollback transaction in WAL: {}",
+                            wal_err
+                        );
+                        res.append_error_note(&format!("WAL RECORD FAILED: {}", wal_err));
+                    }
                 }
             }
         } else if let Some(id) = prepared_tx_id {
@@ -189,13 +226,34 @@ fn finalize_edit_tx<T: CommitOutcome>(
 
     // Use the WAL-prepared transaction ID (written before disk mutation), falling back to
     // recording now only when invoked without a prior prepare (e.g. unit tests).
-    let recorded_tx_id = prepared_tx_id.or_else(|| {
-        if !snapshots.is_empty() {
-            journal.record(tool_name, snapshots.clone()).ok()
-        } else {
-            None
-        }
-    });
+    let recorded_tx_id = match prepared_tx_id {
+        Some(id) => Some(id),
+        None if !snapshots.is_empty() => match journal.record(tool_name, snapshots.clone()) {
+            Ok(id) => Some(id),
+            Err(record_err) => {
+                eprintln!(
+                    "[StormMCP] ERROR: failed to record committed transaction in WAL: {}",
+                    record_err
+                );
+                match restore_files(&snapshots) {
+                    Ok(_) => res.mark_semantic_rollback(
+                        format!("WAL RECORD FAILED (rolled back atomically): {}", record_err),
+                        true,
+                    ),
+                    Err(restore_err) => res.mark_semantic_rollback(
+                        format!(
+                            "CRITICAL WAL RECORD + PARTIAL ROLLBACK FAILURE: record error: {}; restore error: {}",
+                            record_err, restore_err
+                        ),
+                        false,
+                    ),
+                }
+                index.sync_incremental();
+                return err_json(&res);
+            }
+        },
+        None => None,
+    };
 
     if mode == VerifyMode::Check {
         match run_semantic_gate(&index.root, args) {
@@ -210,8 +268,7 @@ fn finalize_edit_tx<T: CommitOutcome>(
                                 clean_rb = false;
                                 res.set_tx_id(id.clone());
                                 final_msg = format!(
-                                    "{}
-WARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
+                                    "{}\nWARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
                                     final_msg, id, wal_err
                                 );
                             }
@@ -221,12 +278,24 @@ WARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
                     Err(restore_err) => {
                         let retained_note = match recorded_tx_id {
                             Some(id) => {
-                                let _ = journal.mark_rollback_required(&id);
-                                res.set_tx_id(id.clone());
-                                format!(
-                                    "Journal entry '{}' was marked ROLLBACK_REQUIRED so startup recovery or storm_undo can retry.",
-                                    id
-                                )
+                                let mark_note = match journal.mark_rollback_required(&id) {
+                                    Ok(()) => format!(
+                                        "Journal entry '{}' was marked ROLLBACK_REQUIRED so startup recovery or storm_undo can retry.",
+                                        id
+                                    ),
+                                    Err(wal_err) => {
+                                        eprintln!(
+                                            "[StormMCP] ERROR: failed to mark WAL entry '{}' as rollback_required: {}",
+                                            id, wal_err
+                                        );
+                                        format!(
+                                            "WARNING: Failed to mark journal entry '{}' as ROLLBACK_REQUIRED ({}).",
+                                            id, wal_err
+                                        )
+                                    }
+                                };
+                                res.set_tx_id(id);
+                                mark_note
                             }
                             None => "No pre-edit snapshots were available.".to_string(),
                         };
@@ -270,12 +339,24 @@ WARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
                     }
                 }
                 Err(restore_err) => {
-                    let _ = journal.mark_rollback_required(&id);
-                    res.set_tx_id(id.clone());
+                    let mark_suffix = match journal.mark_rollback_required(&id) {
+                        Ok(()) => format!("Transaction '{}' retained for recovery.", id),
+                        Err(wal_err) => {
+                            eprintln!(
+                                "[StormMCP] ERROR: failed to mark WAL entry '{}' as rollback_required: {}",
+                                id, wal_err
+                            );
+                            format!(
+                                "Transaction '{}' retained, but marking ROLLBACK_REQUIRED failed ({}).",
+                                id, wal_err
+                            )
+                        }
+                    };
+                    res.set_tx_id(id);
                     res.mark_semantic_rollback(
                         format!(
-                            "CRITICAL WAL COMMIT + PARTIAL ROLLBACK FAILURE: commit error: {}; restore error: {}. Transaction '{}' retained for recovery.",
-                            commit_err, restore_err, id
+                            "CRITICAL WAL COMMIT + PARTIAL ROLLBACK FAILURE: commit error: {}; restore error: {}. {}",
+                            commit_err, restore_err, mark_suffix
                         ),
                         false,
                     );
@@ -364,8 +445,11 @@ fn is_flutter_pubspec(pubspec_path: &Path) -> bool {
         return false;
     };
     content.lines().any(|line| {
-        let trimmed = line.trim();
-        !trimmed.starts_with('#') && trimmed == "sdk: flutter"
+        let without_comment = line.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = without_comment.split_once(':') else {
+            return false;
+        };
+        key.trim() == "sdk" && val.trim().trim_matches(|c| c == '"' || c == '\'') == "flutter"
     })
 }
 
@@ -459,12 +543,14 @@ fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+type SearchHit = (usize, usize, String, Option<String>);
+
 fn scan_file_matches<'a>(
     rel: &'a str,
     content: &str,
     re: &regex::Regex,
     context_lines: usize,
-) -> Option<(&'a str, Vec<(usize, usize, String, Option<String>)>)> {
+) -> Option<(&'a str, Vec<SearchHit>)> {
     let lines: Vec<&str> = content.lines().collect();
     let mut hits = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
@@ -587,7 +673,7 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             .then_with(|| a.cmp(b))
     });
 
-    let per_file_hits: Vec<(&str, Vec<(usize, usize, String, Option<String>)>)> =
+    let per_file_hits: Vec<(&str, Vec<SearchHit>)> =
         if file_keys.len() >= 64 {
             file_keys
                 .par_iter()
@@ -867,10 +953,15 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let snapshots = JournalFileSnapshot::present_from_disk(abs.clone())
-                .ok()
-                .map(|snap| vec![snap])
-                .unwrap_or_default();
+            let snapshots = match JournalFileSnapshot::present_from_disk(abs.clone()) {
+                Ok(snap) => vec![snap],
+                Err(e) => {
+                    return err_text(format!(
+                        "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot '{}': {}",
+                        rel, e
+                    ));
+                }
+            };
 
             let prepared_tx_id = match prepare_wal_tx("storm_edit_tx", dry_run, &snapshots, journal) {
                 Ok(id) => id,
@@ -922,10 +1013,15 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let snapshots = JournalFileSnapshot::present_from_disk(abs.clone())
-                .ok()
-                .map(|snap| vec![snap])
-                .unwrap_or_default();
+            let snapshots = match JournalFileSnapshot::present_from_disk(abs.clone()) {
+                Ok(snap) => vec![snap],
+                Err(e) => {
+                    return err_text(format!(
+                        "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot '{}': {}",
+                        rel, e
+                    ));
+                }
+            };
 
             let prepared_tx_id =
                 match prepare_wal_tx("storm_edit_symbol", dry_run, &snapshots, journal) {
@@ -976,10 +1072,15 @@ fn handle_tool_call(
                 Err(e) => return err_text(e),
             };
             let pre_snaps = if abs.exists() {
-                JournalFileSnapshot::present_from_disk(abs.clone())
-                    .ok()
-                    .map(|s| vec![s])
-                    .unwrap_or_default()
+                match JournalFileSnapshot::present_from_disk(abs.clone()) {
+                    Ok(s) => vec![s],
+                    Err(e) => {
+                        return err_text(format!(
+                            "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot existing file '{}': {}",
+                            rel, e
+                        ));
+                    }
+                }
             } else {
                 vec![JournalFileSnapshot::absent_with_dirs(
                     abs.clone(),
@@ -1021,10 +1122,15 @@ fn handle_tool_call(
                 Err(e) => return err_text(e),
             };
             let pre_snaps = if abs.is_file() {
-                JournalFileSnapshot::present_from_disk(abs.clone())
-                    .ok()
-                    .map(|s| vec![s])
-                    .unwrap_or_default()
+                match JournalFileSnapshot::present_from_disk(abs.clone()) {
+                    Ok(s) => vec![s],
+                    Err(e) => {
+                        return err_text(format!(
+                            "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot '{}': {}",
+                            rel, e
+                        ));
+                    }
+                }
             } else {
                 Vec::new()
             };
@@ -1074,12 +1180,24 @@ fn handle_tool_call(
             };
             let mut pre_snaps = Vec::new();
             if from_abs.is_file() {
-                if let Ok(s) = JournalFileSnapshot::present_from_disk(from_abs.clone()) {
-                    pre_snaps.push(s);
+                match JournalFileSnapshot::present_from_disk(from_abs.clone()) {
+                    Ok(s) => pre_snaps.push(s),
+                    Err(e) => {
+                        return err_text(format!(
+                            "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot source '{}': {}",
+                            from_rel, e
+                        ));
+                    }
                 }
                 if to_abs.exists() {
-                    if let Ok(s) = JournalFileSnapshot::present_from_disk(to_abs.clone()) {
-                        pre_snaps.push(s);
+                    match JournalFileSnapshot::present_from_disk(to_abs.clone()) {
+                        Ok(s) => pre_snaps.push(s),
+                        Err(e) => {
+                            return err_text(format!(
+                                "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot destination '{}': {}",
+                                to_rel, e
+                            ));
+                        }
                     }
                 } else {
                     pre_snaps.push(JournalFileSnapshot::absent_with_dirs(
@@ -1190,9 +1308,16 @@ fn handle_tool_call(
                     Ok(p) => p,
                     Err(e) => return err_text(format!("Edit #{} rejected: {}", i, e)),
                 };
-                if let Ok(snap) = JournalFileSnapshot::present_from_disk(abs.clone()) {
-                    snapshots.push(snap);
-                }
+                let snap = match JournalFileSnapshot::present_from_disk(abs.clone()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return err_text(format!(
+                            "WAL SNAPSHOT FAILED (zero workspace files modified): Edit #{} failed to snapshot '{}': {}",
+                            i, rel, e
+                        ));
+                    }
+                };
+                snapshots.push(snap);
                 items.push(BatchEditItem {
                     path: abs,
                     old_text: old_text.to_string(),
@@ -1392,153 +1517,7 @@ fn main() {
             }
         };
 
-        let req_id = request.id.unwrap_or(Value::Null);
-        let response = match request.method.as_str() {
-            "initialize" => Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: req_id,
-                result: Some(json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {
-                        "tools": {},
-                        "resources": {},
-                        "prompts": {}
-                    },
-                    "serverInfo": {
-                        "name": "storm-mcp",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                })),
-                error: None,
-            }),
-            "notifications/initialized" => None,
-            "ping" => Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: req_id,
-                result: Some(json!({})),
-                error: None,
-            }),
-            "tools/list" => Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: req_id,
-                result: Some(tool_definitions()),
-                error: None,
-            }),
-            "tools/call" => {
-                let tool_name = request
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let tool_args = request
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("arguments"))
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let res = handle_tool_call(tool_name, &tool_args, &mut index, &mut journal);
-                Some(JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: req_id,
-                    result: Some(cap_tool_result(res)),
-                    error: None,
-                })
-            }
-            "resources/list" => Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: req_id,
-                result: Some(resource_definitions()),
-                error: None,
-            }),
-            "resources/read" => {
-                let uri = request
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("uri"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if uri == "storm://workspace/summary" {
-                    index.sync_incremental();
-                    let summary = json!({
-                        "workspaceRoot": index.root.display().to_string(),
-                        "indexedFiles": index.files.len(),
-                        "readErrorCount": index.read_errors.len()
-                    });
-                    Some(JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id: req_id,
-                        result: Some(json!({
-                            "contents": [{
-                                "uri": uri,
-                                "mimeType": "application/json",
-                                "text": serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
-                            }]
-                        })),
-                        error: None,
-                    })
-                } else {
-                    Some(JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id: req_id,
-                        result: None,
-                        error: Some(json!({ "code": -32002, "message": format!("Unknown resource: {}", uri) })),
-                    })
-                }
-            }
-            "prompts/list" => Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: req_id,
-                result: Some(prompt_definitions()),
-                error: None,
-            }),
-            "prompts/get" => {
-                let p_name = request
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if p_name == "storm_safe_refactor" {
-                    let target = request
-                        .params
-                        .as_ref()
-                        .and_then(|p| p.get("arguments"))
-                        .and_then(|a| a.get("targetFile"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("src/main.rs");
-                    let prompt = format!(
-                        "Safely refactor '{}' using StormMCP v{}: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch with verify='check', and (4) use storm_undo to revert any transaction if needed.",
-                        target,
-                        env!("CARGO_PKG_VERSION")
-                    );
-                    Some(JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id: req_id,
-                        result: Some(json!({
-                            "messages": [{
-                                "role": "user",
-                                "content": { "type": "text", "text": prompt }
-                            }]
-                        })),
-                        error: None,
-                    })
-                } else {
-                    Some(JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id: req_id,
-                        result: None,
-                        error: Some(json!({ "code": -32602, "message": format!("Unknown prompt: {}", p_name) })),
-                    })
-                }
-            }
-            unknown => Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: req_id,
-                result: None,
-                error: Some(json!({ "code": -32601, "message": format!("Method not found: {}", unknown) })),
-            }),
-        };
+        let response = dispatch_jsonrpc_request(request, &mut index, &mut journal);
 
         if let Some(resp) = response {
             if let Ok(serialized) = serde_json::to_string(&resp) {
@@ -1546,6 +1525,161 @@ fn main() {
                 let _ = stdout.flush();
             }
         }
+    }
+}
+
+fn dispatch_jsonrpc_request(
+    request: JsonRpcRequest,
+    index: &mut WorkspaceIndex,
+    journal: &mut EditJournal,
+) -> Option<JsonRpcResponse> {
+    // Per JSON-RPC 2.0 / MCP specification, notifications omit `id` and must never receive a response.
+    let req_id = request.id?;
+    match request.method.as_str() {
+        "initialize" => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id: req_id,
+            result: Some(json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
+                },
+                "serverInfo": {
+                    "name": "storm-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            })),
+            error: None,
+        }),
+        "notifications/initialized" => None,
+        "ping" => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id: req_id,
+            result: Some(json!({})),
+            error: None,
+        }),
+        "tools/list" => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id: req_id,
+            result: Some(tool_definitions()),
+            error: None,
+        }),
+        "tools/call" => {
+            let tool_name = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tool_args = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let res = handle_tool_call(tool_name, &tool_args, index, journal);
+            Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(cap_tool_result(res)),
+                error: None,
+            })
+        }
+        "resources/list" => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id: req_id,
+            result: Some(resource_definitions()),
+            error: None,
+        }),
+        "resources/read" => {
+            let uri = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("uri"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if uri == "storm://workspace/summary" {
+                index.sync_incremental();
+                let summary = json!({
+                    "workspaceRoot": index.root.display().to_string(),
+                    "indexedFiles": index.files.len(),
+                    "readErrorCount": index.read_errors.len()
+                });
+                Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: req_id,
+                    result: Some(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                        }]
+                    })),
+                    error: None,
+                })
+            } else {
+                Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: req_id,
+                    result: None,
+                    error: Some(json!({ "code": -32002, "message": format!("Unknown resource: {}", uri) })),
+                })
+            }
+        }
+        "prompts/list" => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id: req_id,
+            result: Some(prompt_definitions()),
+            error: None,
+        }),
+        "prompts/get" => {
+            let p_name = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if p_name == "storm_safe_refactor" {
+                let target = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("arguments"))
+                    .and_then(|a| a.get("targetFile"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("src/main.rs");
+                let prompt = format!(
+                    "Safely refactor '{}' using StormMCP v{}: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch with verify='check', and (4) use storm_undo to revert any transaction if needed.",
+                    target,
+                    env!("CARGO_PKG_VERSION")
+                );
+                Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: req_id,
+                    result: Some(json!({
+                        "messages": [{
+                            "role": "user",
+                            "content": { "type": "text", "text": prompt }
+                        }]
+                    })),
+                    error: None,
+                })
+            } else {
+                Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: req_id,
+                    result: None,
+                    error: Some(json!({ "code": -32602, "message": format!("Unknown prompt: {}", p_name) })),
+                })
+            }
+        }
+        unknown => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id: req_id,
+            result: None,
+            error: Some(json!({ "code": -32601, "message": format!("Method not found: {}", unknown) })),
+        }),
     }
 }
 
@@ -1980,6 +2114,113 @@ mod tests {
                 &["analyze", "--no-fatal-infos", "--no-fatal-warnings"][..]
             ))
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_flutter_pubspec_handles_comments_and_extra_whitespace() {
+        let tmp = std::env::temp_dir().join("storm_v098_flutter_pubspec_comments");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let inline_comment = tmp.join("inline.yaml");
+        fs::write(
+            &inline_comment,
+            "name: app\ndependencies:\n  flutter:\n    sdk :   flutter  # pinned sdk\n",
+        )
+        .unwrap();
+        assert!(is_flutter_pubspec(&inline_comment));
+
+        let double_quoted = tmp.join("double_quoted.yaml");
+        fs::write(
+            &double_quoted,
+            "name: app\ndependencies:\n  flutter:\n    sdk: \"flutter\"\n",
+        )
+        .unwrap();
+        assert!(is_flutter_pubspec(&double_quoted));
+
+        let single_quoted = tmp.join("single_quoted.yaml");
+        fs::write(
+            &single_quoted,
+            "name: app\ndependencies:\n  flutter:\n    sdk: 'flutter' # comment\n",
+        )
+        .unwrap();
+        assert!(is_flutter_pubspec(&single_quoted));
+
+        let commented_out = tmp.join("commented.yaml");
+        fs::write(
+            &commented_out,
+            "name: pure_dart\n# sdk: flutter\ndependencies:\n  path: ^1.9.0\n",
+        )
+        .unwrap();
+        assert!(!is_flutter_pubspec(&commented_out));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jsonrpc_notifications_without_id_are_ignored_without_error() {
+        let tmp = std::env::temp_dir().join("storm_v098_jsonrpc_notifications");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        let notif = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: None,
+            method: "notifications/cancelled".to_string(),
+            params: Some(json!({ "requestId": 1 })),
+        };
+        assert!(dispatch_jsonrpc_request(notif, &mut index, &mut journal).is_none());
+
+        let unknown_req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(42)),
+            method: "unknown/method".to_string(),
+            params: None,
+        };
+        let resp = dispatch_jsonrpc_request(unknown_req, &mut index, &mut journal)
+            .expect("request with id must return -32601");
+        assert_eq!(resp.error.unwrap()["code"], -32601);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_run_check_annotations_mark_non_readonly_and_open_world() {
+        let defs = tool_definitions();
+        let tools = defs["tools"].as_array().unwrap();
+        let check_tool = tools
+            .iter()
+            .find(|t| t["name"] == "storm_run_check")
+            .expect("storm_run_check must be defined");
+        assert_eq!(check_tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(check_tool["annotations"]["openWorldHint"], true);
+    }
+
+    #[test]
+    fn wal_04_edit_tx_fails_closed_when_snapshot_cannot_be_read() {
+        let tmp = std::env::temp_dir().join("storm_v098_wal04_snapshot_fail");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        let resp = handle_tool_call(
+            "storm_edit_tx",
+            &json!({
+                "filePath": "missing.rs",
+                "oldText": "a",
+                "newText": "b"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(resp.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let text = resp["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("WAL SNAPSHOT FAILED"), "{}", text);
 
         let _ = fs::remove_dir_all(&tmp);
     }

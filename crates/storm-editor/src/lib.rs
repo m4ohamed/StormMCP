@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use storm_ast::{find_symbol_resolved, parse_source, SyntaxIssue};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -162,18 +165,13 @@ pub struct UndoResult {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum JournalHealth {
+    #[default]
     Healthy,
     RecoveryRequired { failed_transactions: Vec<String> },
     StorageFailure { reason: String },
     Corrupted { reason: String },
-}
-
-impl Default for JournalHealth {
-    fn default() -> Self {
-        Self::Healthy
-    }
 }
 
 #[derive(Debug, Default)]
@@ -275,36 +273,35 @@ impl EditJournal {
     /// transactions left behind by an unexpected process crash. If an existing WAL file is
     /// corrupted or unreadable, enters fail-closed mode without overwriting the file.
     pub fn with_storage(storage_path: PathBuf) -> Self {
-        let (entries, next_seq, health) = if storage_path.exists() {
-            match fs::read(&storage_path) {
-                Ok(raw) => match serde_json::from_slice::<PersistedJournal>(&raw) {
-                    Ok(persisted) => (persisted.entries, persisted.next_seq, JournalHealth::Healthy),
-                    Err(e) => (
-                        Vec::new(),
-                        0,
-                        JournalHealth::Corrupted {
-                            reason: format!(
-                                "Corrupted WAL file '{}' ({}). Refusing writes to preserve the corrupted file; inspect or remove it before editing.",
-                                storage_path.display(),
-                                e
-                            ),
-                        },
-                    ),
-                },
+        let (entries, next_seq, health) = match fs::read(&storage_path) {
+            Ok(raw) => match serde_json::from_slice::<PersistedJournal>(&raw) {
+                Ok(persisted) => (persisted.entries, persisted.next_seq, JournalHealth::Healthy),
                 Err(e) => (
                     Vec::new(),
                     0,
-                    JournalHealth::StorageFailure {
+                    JournalHealth::Corrupted {
                         reason: format!(
-                            "Unreadable WAL file '{}' ({}). Refusing writes to preserve journal integrity.",
+                            "Corrupted WAL file '{}' ({}). Refusing writes to preserve the corrupted file; inspect or remove it before editing.",
                             storage_path.display(),
                             e
                         ),
                     },
                 ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (Vec::new(), 0, JournalHealth::Healthy)
             }
-        } else {
-            (Vec::new(), 0, JournalHealth::Healthy)
+            Err(e) => (
+                Vec::new(),
+                0,
+                JournalHealth::StorageFailure {
+                    reason: format!(
+                        "Unreadable WAL file '{}' ({}). Refusing writes to preserve journal integrity.",
+                        storage_path.display(),
+                        e
+                    ),
+                },
+            ),
         };
 
         let mut journal = Self {
@@ -395,7 +392,7 @@ impl EditJournal {
         let unresolved: Vec<String> = self
             .entries
             .iter()
-            .filter(|e| e.status == TxStatus::RollbackRequired)
+            .filter(|e| matches!(e.status, TxStatus::Prepared | TxStatus::RollbackRequired))
             .map(|e| e.tx_id.clone())
             .collect();
         if unresolved.is_empty() {
@@ -460,6 +457,12 @@ impl EditJournal {
         self.evict_oldest_committed();
         if let Err(e) = self.persist() {
             self.entries = backup;
+            self.refresh_recovery_health();
+            if matches!(self.health, JournalHealth::Healthy) {
+                self.health = JournalHealth::StorageFailure {
+                    reason: format!("WAL COMMIT PERSIST FAILED for '{}': {}", tx_id, e),
+                };
+            }
             return Err(e);
         }
         Ok(())
@@ -480,10 +483,11 @@ impl EditJournal {
                 tx_id
             ));
         };
-        let prev = self.entries[pos].status;
         self.entries[pos].status = TxStatus::RollbackRequired;
         if let Err(e) = self.persist() {
-            self.entries[pos].status = prev;
+            // Keep `RollbackRequired` in memory so `undo(Some(tx_id))` / `recover_incomplete()`
+            // can still recover the entry once WAL storage is writable again (prevents deadlock).
+            self.refresh_recovery_health();
             return Err(e);
         }
         self.refresh_recovery_health();
@@ -594,6 +598,12 @@ impl EditJournal {
             let removed = self.entries.remove(pos);
             if let Err(e) = self.persist() {
                 self.entries.insert(pos, removed);
+                self.refresh_recovery_health();
+                if matches!(self.health, JournalHealth::Healthy) {
+                    self.health = JournalHealth::StorageFailure {
+                        reason: format!("WAL DISCARD PERSIST FAILED for '{}': {}", tx_id, e),
+                    };
+                }
                 return Err(e);
             }
             self.refresh_recovery_health();
@@ -653,7 +663,10 @@ impl EditJournal {
         };
 
         if matches!(self.health, JournalHealth::RecoveryRequired { .. })
-            && self.entries[idx].status != TxStatus::RollbackRequired
+            && !matches!(
+                self.entries[idx].status,
+                TxStatus::Prepared | TxStatus::RollbackRequired
+            )
         {
             return UndoResult {
                 undone: false,
@@ -666,11 +679,13 @@ impl EditJournal {
 
         match restore_files(&self.entries[idx].snapshots) {
             Ok(n) => {
-                let entry = self.entries.remove(idx);
+                let mut entry = self.entries.remove(idx);
                 if let Err(e) = self.persist() {
                     let tx_id_str = entry.tx_id.clone();
                     let tool_str = entry.tool.clone();
+                    entry.status = TxStatus::RollbackRequired;
                     self.entries.insert(idx, entry);
+                    self.refresh_recovery_health();
                     return UndoResult {
                         undone: false,
                         tx_id: tx_id_str.clone(),
@@ -695,15 +710,22 @@ impl EditJournal {
                 }
             }
             Err(err) => {
-                let entry = &self.entries[idx];
+                self.entries[idx].status = TxStatus::RollbackRequired;
+                let tx_id_str = self.entries[idx].tx_id.clone();
+                let tool_str = self.entries[idx].tool.clone();
+                let persist_note = match self.persist() {
+                    Ok(()) => String::new(),
+                    Err(pe) => format!(" (WAL persist also failed: {})", pe),
+                };
+                self.refresh_recovery_health();
                 UndoResult {
                     undone: false,
-                    tx_id: entry.tx_id.clone(),
-                    tool: entry.tool.clone(),
+                    tx_id: tx_id_str.clone(),
+                    tool: tool_str,
                     files_restored: 0,
                     message: format!(
-                        "Undo failed while restoring files (journal entry '{}' retained): {}",
-                        entry.tx_id, err
+                        "Undo failed while restoring files (journal entry '{}' retained and marked ROLLBACK_REQUIRED): {}{}",
+                        tx_id_str, err, persist_note
                     ),
                 }
             }
@@ -921,12 +943,19 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     atomic_write_file_with_mode(target, data, existing_mode)
 }
 
+fn resolve_parent_dir(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn atomic_write_file_with_mode(
     target: &Path,
     data: &[u8],
     unix_mode: Option<u32>,
 ) -> std::io::Result<()> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let parent = resolve_parent_dir(target);
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -935,11 +964,13 @@ fn atomic_write_file_with_mode(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path: PathBuf = parent.join(format!(
-        ".{}.storm_tmp_{}_{}",
+        ".{}.storm_tmp_{}_{}_{}",
         file_name,
         std::process::id(),
-        nanos
+        nanos,
+        seq
     ));
 
     let write_res = (|| -> std::io::Result<()> {
@@ -1023,16 +1054,49 @@ pub fn apply_transactional_batch(
         path: PathBuf,
         original: String,
         candidate: String,
-        lines_before: usize,
-        lines_after: usize,
     }
 
     let mut prepared: Vec<PreparedEdit> = Vec::with_capacity(edits.len());
     let mut results: Vec<TxEditResult> = Vec::with_capacity(edits.len());
+    let mut seen_paths: HashSet<PathBuf> = HashSet::with_capacity(edits.len());
     let mut any_failed = false;
 
     for item in edits {
         let file_display = item.path.display().to_string();
+        let canonical = fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+        if !seen_paths.insert(canonical) {
+            any_failed = true;
+            results.push(TxEditResult {
+                committed: false,
+                rolled_back: true,
+                dry_run,
+                tx_id: None,
+                file: file_display,
+                message: "Duplicate target file path in batch edit; combine edits to the same file into a single entry."
+                    .to_string(),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+                diff: None,
+            });
+            continue;
+        }
+        if item.old_text.is_empty() {
+            any_failed = true;
+            results.push(TxEditResult {
+                committed: false,
+                rolled_back: true,
+                dry_run,
+                tx_id: None,
+                file: file_display,
+                message: "Invalid edit: `oldText` must not be empty.".to_string(),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+                diff: None,
+            });
+            continue;
+        }
         let original = match fs::read_to_string(&item.path) {
             Ok(s) => s,
             Err(e) => {
@@ -1128,8 +1192,6 @@ pub fn apply_transactional_batch(
             path: item.path.clone(),
             original,
             candidate,
-            lines_before,
-            lines_after,
         });
         results.push(TxEditResult {
             committed: false,
@@ -1295,10 +1357,51 @@ pub fn apply_symbol_replace(
         }
     };
 
-    let mut candidate = String::with_capacity(original.len() + new_source.len());
-    candidate.push_str(&original[..sym.start_byte]);
+    if sym.start_byte > sym.end_byte {
+        return TxEditResult {
+            committed: false,
+            rolled_back: false,
+            dry_run,
+            tx_id: None,
+            file: file_display,
+            message: format!(
+                "Invalid inverted symbol byte span [{}..{}] for '{}'.",
+                sym.start_byte, sym.end_byte, sym.qualified_name
+            ),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after: lines_before,
+            diff: None,
+        };
+    }
+    let (Some(prefix), Some(suffix)) = (
+        original.get(..sym.start_byte),
+        original.get(sym.end_byte..),
+    ) else {
+        return TxEditResult {
+            committed: false,
+            rolled_back: false,
+            dry_run,
+            tx_id: None,
+            file: file_display,
+            message: format!(
+                "Invalid symbol byte span [{}..{}] for '{}' (file length {} bytes or non-UTF-8 boundary).",
+                sym.start_byte,
+                sym.end_byte,
+                sym.qualified_name,
+                original.len()
+            ),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after: lines_before,
+            diff: None,
+        };
+    };
+
+    let mut candidate = String::with_capacity(prefix.len() + new_source.len() + suffix.len());
+    candidate.push_str(prefix);
     candidate.push_str(new_source);
-    candidate.push_str(&original[sym.end_byte..]);
+    candidate.push_str(suffix);
     let lines_after = candidate.lines().count();
 
     if verify_syntax {
@@ -1648,6 +1751,41 @@ pub fn apply_delete_file(path: &Path, dry_run: bool) -> (TxEditResult, Vec<Journ
     }
 }
 
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        const EXDEV: i32 = 18;
+        err.raw_os_error() == Some(EXDEV)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_NOT_SAME_DEVICE: i32 = 17;
+        err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn is_same_physical_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn apply_rename_file(
     from: &Path,
     to: &Path,
@@ -1816,9 +1954,53 @@ pub fn apply_rename_file(
     ];
 
     // Prefer native atomic `fs::rename` on the same filesystem (zero dual-file crash window,
-    // preserves inode and permissions). Fall back to copy+remove only when `fs::rename` fails
-    // (e.g. cross-device move EXDEV).
-    if fs::rename(from, to).is_err() {
+    // preserves inode and permissions). Fall back to copy+remove ONLY on EXDEV (cross-device
+    // move), and verify source and destination are not the same physical file before removing.
+    if let Err(rename_err) = fs::rename(from, to) {
+        if !is_cross_device_error(&rename_err) {
+            for dir in &created_dirs {
+                let _ = fs::remove_dir(dir);
+            }
+            return (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: true,
+                    dry_run: false,
+                    tx_id: None,
+                    file: to_display.clone(),
+                    message: format!(
+                        "Failed to rename '{}' to '{}': {}",
+                        from_display, to_display, rename_err
+                    ),
+                    syntax_errors: Vec::new(),
+                    lines_before: line_count,
+                    lines_after: line_count,
+                    diff: None,
+                },
+                Vec::new(),
+            );
+        }
+        if is_same_physical_file(from, to) {
+            for dir in &created_dirs {
+                let _ = fs::remove_dir(dir);
+            }
+            return (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: true,
+                    dry_run: false,
+                    tx_id: None,
+                    file: to_display,
+                    message: "Source and destination refer to the same physical file.".to_string(),
+                    syntax_errors: Vec::new(),
+                    lines_before: line_count,
+                    lines_after: line_count,
+                    diff: None,
+                },
+                Vec::new(),
+            );
+        }
+
         if let Err(e) = atomic_write_file_with_mode(to, &from_bytes, from_mode) {
             for dir in &created_dirs {
                 let _ = fs::remove_dir(dir);
@@ -1837,6 +2019,25 @@ pub fn apply_rename_file(
                     diff: None,
                 },
                 Vec::new(),
+            );
+        }
+
+        if is_same_physical_file(from, to) {
+            return (
+                TxEditResult {
+                    committed: false,
+                    rolled_back: false,
+                    dry_run: false,
+                    tx_id: None,
+                    file: from_display,
+                    message: "PARTIAL ROLLBACK FAILURE: Destination resolved to the same physical file as source after cross-device copy; refused to delete source."
+                        .to_string(),
+                    syntax_errors: Vec::new(),
+                    lines_before: line_count,
+                    lines_after: line_count,
+                    diff: None,
+                },
+                snapshots,
             );
         }
 
@@ -2231,7 +2432,7 @@ mod tests {
         );
         assert!(res.is_err(), "prepare must fail closed when WAL cannot be persisted");
         assert!(
-            journal.undo(None).undone == false,
+            !journal.undo(None).undone,
             "failed prepare must not leave ghost entries in memory"
         );
 
@@ -2633,18 +2834,213 @@ mod tests {
     fn record_fails_closed_when_wal_unwritable_and_restores_memory() {
         let dir = std::env::temp_dir().join("storm_v097_record_fail_closed");
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let blocker = dir.join("blocker");
-        fs::write(&blocker, "not a dir").unwrap();
-        let impossible_wal = blocker.join("wal.json");
+        let wal_dir = dir.join("wal_holder");
+        fs::create_dir_all(&wal_dir).unwrap();
+        let wal_path = wal_dir.join("wal.json");
 
-        let mut j = EditJournal::with_storage(impossible_wal);
+        let mut j = EditJournal::with_storage(wal_path);
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "not a dir").unwrap();
+
         let err = j
             .record("storm_edit_tx", Vec::new())
             .expect_err("record must fail closed when WAL persist fails");
         assert!(err.contains("WAL RECORD FAILED"), "{}", err);
         assert!(!j.undo(None).undone);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_03_with_storage_treats_non_notfound_read_error_as_storage_failure() {
+        let dir = std::env::temp_dir().join("storm_v098_wal03_storage_failure");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Passing a directory path causes fs::read to fail with IsADirectory / PermissionDenied,
+        // NOT ErrorKind::NotFound, so the journal must enter StorageFailure fail-closed mode.
+        let j = EditJournal::with_storage(dir.clone());
+        assert!(
+            matches!(j.health(), JournalHealth::StorageFailure { .. }),
+            "expected StorageFailure, got {:?}",
+            j.health()
+        );
+        assert!(!j.is_write_allowed());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_01_commit_persist_failure_and_partial_undo_restore_lock_health() {
+        let dir = std::env::temp_dir().join("storm_v098_wal01_health_transitions");
+        let _ = fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal_holder");
+        let sub_dir = dir.join("sub");
+        fs::create_dir_all(&wal_dir).unwrap();
+        fs::create_dir_all(&sub_dir).unwrap();
+        let wal_path = wal_dir.join("wal.json");
+        let target = sub_dir.join("a.rs");
+        fs::write(&target, "pub fn a() -> i32 { 1 }\n").unwrap();
+
+        let mut j = EditJournal::with_storage(wal_path);
+        let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let tx1 = j.prepare("storm_edit_tx", vec![snap]).unwrap();
+
+        // Block WAL so commit() fails persist -> health must no longer be Healthy.
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+        assert!(j.commit(&tx1).is_err());
+        assert!(
+            matches!(
+                j.health(),
+                JournalHealth::RecoveryRequired { .. } | JournalHealth::StorageFailure { .. }
+            ),
+            "commit persist failure must lock health: {:?}",
+            j.health()
+        );
+        assert!(!j.is_write_allowed());
+
+        // Restore WAL dir, undo tx1 to return to Healthy, then test partial restore failure in undo().
+        fs::remove_file(&wal_dir).unwrap();
+        fs::create_dir_all(&wal_dir).unwrap();
+        assert!(j.undo(Some(&tx1)).undone);
+        assert_eq!(j.health(), &JournalHealth::Healthy);
+
+        let snap2 = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let tx2 = j.prepare("storm_edit_tx", vec![snap2]).unwrap();
+        j.commit(&tx2).unwrap();
+        fs::remove_dir_all(&sub_dir).unwrap();
+
+        let u_fail = j.undo(Some(&tx2));
+        assert!(!u_fail.undone);
+        assert!(
+            matches!(j.health(), JournalHealth::RecoveryRequired { .. }),
+            "partial restore failure in undo must lock health to RecoveryRequired: {:?}",
+            j.health()
+        );
+        assert!(!j.is_write_allowed());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rb_02_batch_rejects_duplicate_paths_and_empty_old_text() {
+        let dir = std::env::temp_dir().join("storm_v098_rb02_batch_guards");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.rs");
+        fs::write(&f, "pub fn a() -> i32 { 1 }\n").unwrap();
+
+        let dup = apply_transactional_batch(
+            &[
+                BatchEditItem {
+                    path: f.clone(),
+                    old_text: "1".to_string(),
+                    new_text: "2".to_string(),
+                },
+                BatchEditItem {
+                    path: f.clone(),
+                    old_text: "1".to_string(),
+                    new_text: "3".to_string(),
+                },
+            ],
+            true,
+            false,
+        );
+        assert!(!dup.committed);
+        assert!(dup.results[1].message.contains("Duplicate target file path"));
+
+        let empty_file = dir.join("empty.rs");
+        fs::write(&empty_file, "").unwrap();
+        let empty_old = apply_transactional_batch(
+            &[BatchEditItem {
+                path: empty_file.clone(),
+                old_text: String::new(),
+                new_text: "pub fn x() {}\n".to_string(),
+            }],
+            false,
+            false,
+        );
+        assert!(!empty_old.committed);
+        assert!(empty_old.results[0].message.contains("must not be empty"));
+        assert_eq!(fs::read_to_string(&empty_file).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_01_mark_rollback_required_persist_failure_is_recoverable_and_discard_committed_sets_storage_failure() {
+        let dir = std::env::temp_dir().join("storm_v098_wal01_no_deadlock");
+        let _ = fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal_holder");
+        fs::create_dir_all(&wal_dir).unwrap();
+        let wal_path = wal_dir.join("wal.json");
+        let target = dir.join("a.rs");
+        let orig = "pub fn a() -> i32 { 1 }\n";
+        fs::write(&target, orig).unwrap();
+
+        let mut j = EditJournal::with_storage(wal_path);
+        let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let tx1 = j.prepare("storm_edit_tx", vec![snap]).unwrap();
+        fs::write(&target, "pub fn a() -> i32 { 2 }\n").unwrap();
+        j.commit(&tx1).unwrap();
+
+        // Block WAL so mark_rollback_required() fails to persist.
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+        assert!(j.mark_rollback_required(&tx1).is_err());
+        assert!(
+            matches!(j.health(), JournalHealth::RecoveryRequired { .. }),
+            "mark_rollback_required persist failure must lock health to RecoveryRequired: {:?}",
+            j.health()
+        );
+        assert!(!j.is_write_allowed());
+
+        // Restore WAL dir: tx1 must remain RollbackRequired in memory so targeted undo recovers cleanly.
+        fs::remove_file(&wal_dir).unwrap();
+        fs::create_dir_all(&wal_dir).unwrap();
+        let u = j.undo(Some(&tx1));
+        assert!(
+            u.undone,
+            "journal must recover cleanly without deadlocking after mark_rollback_required persist failure: {}",
+            u.message
+        );
+        assert_eq!(j.health(), &JournalHealth::Healthy);
+        assert_eq!(fs::read_to_string(&target).unwrap(), orig);
+
+        // Verify discard() persist failure on a Committed transaction transitions to StorageFailure
+        // rather than a deadlocked RecoveryRequired state.
+        let snap2 = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
+        let tx2 = j.prepare("storm_edit_tx", vec![snap2]).unwrap();
+        j.commit(&tx2).unwrap();
+
+        fs::remove_dir_all(&wal_dir).unwrap();
+        fs::write(&wal_dir, "blocker").unwrap();
+        assert!(j.discard(&tx2).is_err());
+        assert!(
+            matches!(j.health(), JournalHealth::StorageFailure { .. }),
+            "discard persist failure on Committed tx must set StorageFailure: {:?}",
+            j.health()
+        );
+        assert!(!j.is_write_allowed());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_01_atomic_write_handles_bare_relative_filename() {
+        assert_eq!(Path::new("bare.txt").parent(), Some(Path::new("")));
+        assert_eq!(resolve_parent_dir(Path::new("bare.txt")), Path::new("."));
+        assert_eq!(resolve_parent_dir(Path::new("a/b.txt")), Path::new("a"));
+        assert_eq!(resolve_parent_dir(Path::new("")), Path::new("."));
+
+        let dir = std::env::temp_dir().join("storm_v098_fs01_bare_rel");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("bare.txt");
+        atomic_write_file_with_mode(&target, b"hello", None).unwrap();
+        atomic_write_file_with_mode(&target, b"world", None).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "world");
         let _ = fs::remove_dir_all(&dir);
     }
 }
