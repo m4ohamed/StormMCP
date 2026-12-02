@@ -788,7 +788,7 @@ fn handle_list_files(args: &Value, index: &WorkspaceIndex) -> Value {
     let mut files = Vec::new();
     for entry_res in builder.build() {
         let Ok(entry) = entry_res else { continue };
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let abs = entry.path();
@@ -945,8 +945,8 @@ fn validate_xml_well_formed(source: &str, require_plist_root: bool) -> Vec<Value
         let start_col = col;
         let rest = &source[i..];
 
-        if rest.starts_with("<!--") {
-            if let Some(end_off) = rest[4..].find("-->") {
+        if let Some(after_open) = rest.strip_prefix("<!--") {
+            if let Some(end_off) = after_open.find("-->") {
                 advance(&mut i, &mut line, &mut col, 4 + end_off + 3);
                 continue;
             } else {
@@ -959,8 +959,8 @@ fn validate_xml_well_formed(source: &str, require_plist_root: bool) -> Vec<Value
                 break;
             }
         }
-        if rest.starts_with("<![CDATA[") {
-            if let Some(end_off) = rest[9..].find("]]>") {
+        if let Some(after_open) = rest.strip_prefix("<![CDATA[") {
+            if let Some(end_off) = after_open.find("]]>") {
                 advance(&mut i, &mut line, &mut col, 9 + end_off + 3);
                 continue;
             } else {
@@ -973,8 +973,8 @@ fn validate_xml_well_formed(source: &str, require_plist_root: bool) -> Vec<Value
                 break;
             }
         }
-        if rest.starts_with("<?") {
-            if let Some(end_off) = rest[2..].find("?>") {
+        if let Some(after_open) = rest.strip_prefix("<?") {
+            if let Some(end_off) = after_open.find("?>") {
                 advance(&mut i, &mut line, &mut col, 2 + end_off + 2);
                 continue;
             } else {
@@ -2859,8 +2859,13 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("ios")).unwrap();
         fs::create_dir_all(tmp.join("lib")).unwrap();
-        let init = run_command_with_timeout("git", &["init"], &tmp, Duration::from_secs(10));
-        if init.is_err() || !init.unwrap().status.success() {
+        let Ok(init_out) =
+            run_command_with_timeout("git", &["init"], &tmp, Duration::from_secs(10))
+        else {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        };
+        if !init_out.status.success() {
             let _ = fs::remove_dir_all(&tmp);
             return;
         }
