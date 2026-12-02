@@ -57,6 +57,12 @@ pub fn tool_definitions() -> Value {
         "idempotentHint": true,
         "openWorldHint": false
     });
+    let exec_check = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+    });
 
     json!({
         "tools": [
@@ -84,7 +90,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_git_status",
                 "annotations": ro_local,
-                "description": "Read-only Git working tree status: runs `git status --porcelain` in the workspace root and returns categorized staged, modified, untracked, deleted, and renamed paths.",
+                "description": "Read-only Git working tree status: runs `git status --porcelain -uall` in the workspace root and returns categorized staged, modified, untracked, deleted, and renamed paths.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -363,8 +369,8 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "storm_run_check",
-                "annotations": ro_local,
-                "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `dart`, `tsc`, `pytest`, `dotnet`, `go`, `mvn`, `gradle`) with 1 MiB output bounds.",
+                "annotations": exec_check,
+                "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `flutter`, `dart`, `tsc`, `pytest`, `dotnet`, `go`, `mvn`, `gradle`) with 1 MiB output bounds.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
