@@ -155,6 +155,7 @@ fn prepare_wal_tx(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_edit_tx<T: CommitOutcome>(
     tool_name: &str,
     mut res: T,
@@ -542,12 +543,14 @@ fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+type SearchHit = (usize, usize, String, Option<String>);
+
 fn scan_file_matches<'a>(
     rel: &'a str,
     content: &str,
     re: &regex::Regex,
     context_lines: usize,
-) -> Option<(&'a str, Vec<(usize, usize, String, Option<String>)>)> {
+) -> Option<(&'a str, Vec<SearchHit>)> {
     let lines: Vec<&str> = content.lines().collect();
     let mut hits = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
@@ -670,7 +673,7 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             .then_with(|| a.cmp(b))
     });
 
-    let per_file_hits: Vec<(&str, Vec<(usize, usize, String, Option<String>)>)> =
+    let per_file_hits: Vec<(&str, Vec<SearchHit>)> =
         if file_keys.len() >= 64 {
             file_keys
                 .par_iter()
@@ -1531,9 +1534,7 @@ fn dispatch_jsonrpc_request(
     journal: &mut EditJournal,
 ) -> Option<JsonRpcResponse> {
     // Per JSON-RPC 2.0 / MCP specification, notifications omit `id` and must never receive a response.
-    let Some(req_id) = request.id else {
-        return None;
-    };
+    let req_id = request.id?;
     match request.method.as_str() {
         "initialize" => Some(JsonRpcResponse {
             jsonrpc: "2.0",
