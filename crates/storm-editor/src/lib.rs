@@ -1976,7 +1976,7 @@ pub fn apply_rename_file(
                     rolled_back: true,
                     dry_run: false,
                     tx_id: None,
-                    file: to_display,
+                    file: to_display.clone(),
                     message: format!(
                         "Failed to rename '{}' to '{}': {}",
                         from_display, to_display, rename_err
