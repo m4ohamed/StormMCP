@@ -116,7 +116,7 @@ fn e2e_initialize_tools_resources_prompts_and_error_handling() {
         Some(env!("CARGO_PKG_VERSION"))
     );
     assert_eq!(responses[1]["id"].as_i64(), Some(2));
-    assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 23);
     assert!(!responses[3]["result"]["resources"].as_array().unwrap().is_empty());
     assert!(responses[4]["result"]["contents"][0]["text"]
         .as_str()

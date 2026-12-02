@@ -2,6 +2,11 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.8] - 2026-12-02
+- **Workspace File Discovery (`storm_list_files` — 22nd MCP Tool):** Added `.gitignore`-aware, workspace-confined file listing with `dir`, `extensions`, `maxDepth`, `maxEntries`, and `includeHidden` filters sorted deterministically—enabling agents to discover non-AST files such as `supabase/migrations/*.sql`, `.plist`, `.xml`, `.json`, and `.yaml` without leaving StormMCP.
+- **Read-Only Git Status (`storm_git_status` — 23rd MCP Tool):** Added a safe, read-only `git status --porcelain` tool returning categorized `staged`, `modified`, `untracked`, `deleted`, and `renamed` paths with optional `pathPrefix` scoping so agents can verify edit boundaries cleanly.
+- **Structured Config Syntax Validation (`storm_verify_syntax`):** Extended `storm_verify_syntax` beyond the 11 Tree-Sitter languages to validate **JSON / `.arb`** files via `serde_json` and **XML / `.plist` / `.csproj` / `.svg` / `.xaml` / `.entitlements`** files (including `<plist>` root checks for `Info.plist`) with exact line/column diagnostics.
+
 ## [0.9.7] - 2026-11-30
 - **Unified `JournalHealth` State Machine & Write Gate (`storm-editor`, `storm-server`):** Added `JournalHealth::{Healthy, RecoveryRequired, StorageFailure, Corrupted}` with `health()`, `is_write_allowed()`, and `ensure_write_allowed()` enforced directly inside `EditJournal`. Any unresolved `RollbackRequired` transaction left after `recover_incomplete()` now locks the workspace in `JournalHealth::RecoveryRequired` across restarts, blocking new `prepare()`, `record()`, and normal `undo(None)` calls until recovery succeeds and transitions health back to `Healthy`.
 - **Zero-Silent-Failure `record()` & Explicit `flush()` (`storm-editor`, `storm-server`):** Upgraded `EditJournal::record()` to return `Result<String, String>` (enforcing `ensure_write_allowed()` and rolling back in-memory state if `persist()` fails) and added an explicit `f.flush()?` before `f.sync_all()?` in `atomic_write_file_with_mode()`.

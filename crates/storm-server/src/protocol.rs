@@ -57,12 +57,6 @@ pub fn tool_definitions() -> Value {
         "idempotentHint": true,
         "openWorldHint": false
     });
-    let exec_check = json!({
-        "readOnlyHint": false,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": true
-    });
 
     json!({
         "tools": [
@@ -71,6 +65,32 @@ pub fn tool_definitions() -> Value {
                 "annotations": ro_local,
                 "description": "Compact overview of indexed files (respecting .gitignore), detected languages (Rust, Dart, TS/TSX, JS, Python, C/C++, C#/Unity, Kotlin, Java, Go, HLSL/Shaders), detected project manifests (Cargo.toml, .csproj, pubspec.yaml), symbol counts, read errors, and syntax health across the workspace.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "storm_list_files",
+                "annotations": ro_local,
+                "description": "Lists workspace files (including non-AST files such as .sql migrations, .plist, .xml, .json, .yaml, assets) respecting .gitignore and workspace path confinement, sorted deterministically.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "dir": { "type": "string", "description": "Optional workspace-relative subdirectory to list (default: workspace root)" },
+                        "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extensions to include (e.g. ['sql', 'plist', 'yaml'])" },
+                        "maxDepth": { "type": "integer", "description": "Optional maximum directory depth (1..20)" },
+                        "maxEntries": { "type": "integer", "description": "Maximum file paths to return (default: 200, max: 1000)" },
+                        "includeHidden": { "type": "boolean", "description": "Include dotfiles/hidden directories except .git (default: false)" }
+                    }
+                }
+            },
+            {
+                "name": "storm_git_status",
+                "annotations": ro_local,
+                "description": "Read-only Git working tree status: runs `git status --porcelain` in the workspace root and returns categorized staged, modified, untracked, deleted, and renamed paths.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "pathPrefix": { "type": "string", "description": "Optional workspace-relative path prefix filter (e.g. 'lib/' or 'ios/')" }
+                    }
+                }
             },
             {
                 "name": "storm_project_info",
@@ -309,7 +329,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_verify_syntax",
                 "annotations": ro_local,
-                "description": "Runs native Tree-Sitter AST syntax validation on a single file or the entire workspace.",
+                "description": "Runs native Tree-Sitter AST syntax validation (11 programming languages) plus structural validation for JSON/ARB and XML/Plist config files (Info.plist, AndroidManifest.xml, .csproj) on a single file or the entire workspace.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -343,8 +363,8 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "storm_run_check",
-                "annotations": exec_check,
-                "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `flutter`, `dart`, `tsc`, `pytest`, `dotnet`, `go`, `mvn`, `gradle`) with 1 MiB output bounds.",
+                "annotations": ro_local,
+                "description": "Runs a timeout-guarded compiler or linter check (`cargo`, `dart`, `tsc`, `pytest`, `dotnet`, `go`, `mvn`, `gradle`) with 1 MiB output bounds.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

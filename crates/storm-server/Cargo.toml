@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
@@ -19,6 +20,6 @@ rayon.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-storm-ast = { version = "0.9.7", path = "../storm-ast" }
-storm-spectral = { version = "0.9.7", path = "../storm-spectral" }
-storm-editor = { version = "0.9.7", path = "../storm-editor" }
+storm-ast = { version = "0.9.8", path = "../storm-ast" }
+storm-spectral = { version = "0.9.8", path = "../storm-spectral" }
+storm-editor = { version = "0.9.8", path = "../storm-editor" }

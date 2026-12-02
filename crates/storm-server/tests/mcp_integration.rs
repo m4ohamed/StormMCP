@@ -159,7 +159,7 @@ fn initialize_ping_and_tool_list() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names.len(), 21, "tool count changed: {names:?}");
+    assert_eq!(names.len(), 23, "tool count changed: {names:?}");
     for expected in [
         "storm_edit_tx",
         "storm_edit_batch",
@@ -167,6 +167,8 @@ fn initialize_ping_and_tool_list() {
         "storm_create_file",
         "storm_delete_file",
         "storm_rename_file",
+        "storm_list_files",
+        "storm_git_status",
         "storm_project_info",
         "storm_undo",
         "storm_pack_context",
