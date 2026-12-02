@@ -233,10 +233,9 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
 fn extract_shaderlab_hlsl_blocks(source: &str) -> Vec<(usize, usize, &str)> {
     let mut blocks = Vec::new();
     let mut offset = 0usize;
-    let mut line_idx = 0usize;
     let mut active_start: Option<(usize, usize, &'static str)> = None;
 
-    for raw_line in source.split_inclusive('\n') {
+    for (line_idx, raw_line) in source.split_inclusive('\n').enumerate() {
         let trimmed = raw_line.trim();
         let next_offset = offset + raw_line.len();
         if let Some((start_byte, start_line, end_marker)) = active_start {
@@ -252,7 +251,6 @@ fn extract_shaderlab_hlsl_blocks(source: &str) -> Vec<(usize, usize, &str)> {
             active_start = Some((next_offset, line_idx + 1, "ENDCG"));
         }
         offset = next_offset;
-        line_idx += 1;
     }
 
     blocks
