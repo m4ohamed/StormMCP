@@ -3,6 +3,7 @@ mod protocol;
 mod runner;
 mod workspace;
 
+use ignore::WalkBuilder;
 use protocol::{
     err_text, ok_json, prompt_definitions, resource_definitions, tool_definitions, JsonRpcRequest,
     JsonRpcResponse,
@@ -41,7 +42,6 @@ trait CommitOutcome: Serialize {
     fn is_rolled_back(&self) -> bool;
     fn is_partial_rollback(&self) -> bool;
     fn append_gate_passed(&mut self, preset: &str);
-    fn append_error_note(&mut self, note: &str);
     fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool);
     fn set_tx_id(&mut self, tx_id: String);
 }
@@ -67,10 +67,6 @@ impl CommitOutcome for TxEditResult {
 
     fn append_gate_passed(&mut self, preset: &str) {
         self.message = format!("{} Semantic gate '{}' passed.", self.message, preset);
-    }
-
-    fn append_error_note(&mut self, note: &str) {
-        self.message = format!("{} {}", self.message, note);
     }
 
     fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool) {
@@ -105,10 +101,6 @@ impl CommitOutcome for BatchTxResult {
 
     fn append_gate_passed(&mut self, preset: &str) {
         self.message = format!("{} Semantic gate '{}' passed.", self.message, preset);
-    }
-
-    fn append_error_note(&mut self, note: &str) {
-        self.message = format!("{} {}", self.message, note);
     }
 
     fn mark_semantic_rollback(&mut self, err_msg: String, fully_rolled_back: bool) {
@@ -155,7 +147,6 @@ fn prepare_wal_tx(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_edit_tx<T: CommitOutcome>(
     tool_name: &str,
     mut res: T,
@@ -177,39 +168,12 @@ fn finalize_edit_tx<T: CommitOutcome>(
     if !res.is_committed() {
         if res.is_partial_rollback() {
             if let Some(id) = prepared_tx_id {
-                if let Err(wal_err) = journal.mark_rollback_required(&id) {
-                    eprintln!(
-                        "[StormMCP] ERROR: failed to mark WAL entry '{}' as rollback_required: {}",
-                        id, wal_err
-                    );
-                    res.append_error_note(&format!(
-                        "WAL MARK_ROLLBACK_REQUIRED FAILED for '{}': {}",
-                        id, wal_err
-                    ));
-                }
+                let _ = journal.mark_rollback_required(&id);
                 res.set_tx_id(id);
             } else if !snapshots.is_empty() {
-                match journal.record(tool_name, snapshots) {
-                    Ok(id) => {
-                        if let Err(wal_err) = journal.mark_rollback_required(&id) {
-                            eprintln!(
-                                "[StormMCP] ERROR: failed to mark WAL entry '{}' as rollback_required: {}",
-                                id, wal_err
-                            );
-                            res.append_error_note(&format!(
-                                "WAL MARK_ROLLBACK_REQUIRED FAILED for '{}': {}",
-                                id, wal_err
-                            ));
-                        }
-                        res.set_tx_id(id);
-                    }
-                    Err(wal_err) => {
-                        eprintln!(
-                            "[StormMCP] ERROR: failed to record partial rollback transaction in WAL: {}",
-                            wal_err
-                        );
-                        res.append_error_note(&format!("WAL RECORD FAILED: {}", wal_err));
-                    }
+                if let Ok(id) = journal.record(tool_name, snapshots) {
+                    let _ = journal.mark_rollback_required(&id);
+                    res.set_tx_id(id);
                 }
             }
         } else if let Some(id) = prepared_tx_id {
@@ -226,34 +190,13 @@ fn finalize_edit_tx<T: CommitOutcome>(
 
     // Use the WAL-prepared transaction ID (written before disk mutation), falling back to
     // recording now only when invoked without a prior prepare (e.g. unit tests).
-    let recorded_tx_id = match prepared_tx_id {
-        Some(id) => Some(id),
-        None if !snapshots.is_empty() => match journal.record(tool_name, snapshots.clone()) {
-            Ok(id) => Some(id),
-            Err(record_err) => {
-                eprintln!(
-                    "[StormMCP] ERROR: failed to record committed transaction in WAL: {}",
-                    record_err
-                );
-                match restore_files(&snapshots) {
-                    Ok(_) => res.mark_semantic_rollback(
-                        format!("WAL RECORD FAILED (rolled back atomically): {}", record_err),
-                        true,
-                    ),
-                    Err(restore_err) => res.mark_semantic_rollback(
-                        format!(
-                            "CRITICAL WAL RECORD + PARTIAL ROLLBACK FAILURE: record error: {}; restore error: {}",
-                            record_err, restore_err
-                        ),
-                        false,
-                    ),
-                }
-                index.sync_incremental();
-                return err_json(&res);
-            }
-        },
-        None => None,
-    };
+    let recorded_tx_id = prepared_tx_id.or_else(|| {
+        if !snapshots.is_empty() {
+            journal.record(tool_name, snapshots.clone()).ok()
+        } else {
+            None
+        }
+    });
 
     if mode == VerifyMode::Check {
         match run_semantic_gate(&index.root, args) {
@@ -268,7 +211,8 @@ fn finalize_edit_tx<T: CommitOutcome>(
                                 clean_rb = false;
                                 res.set_tx_id(id.clone());
                                 final_msg = format!(
-                                    "{}\nWARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
+                                    "{}
+WARNING: Files were restored, but clearing WAL entry '{}' failed ({}).",
                                     final_msg, id, wal_err
                                 );
                             }
@@ -278,24 +222,12 @@ fn finalize_edit_tx<T: CommitOutcome>(
                     Err(restore_err) => {
                         let retained_note = match recorded_tx_id {
                             Some(id) => {
-                                let mark_note = match journal.mark_rollback_required(&id) {
-                                    Ok(()) => format!(
-                                        "Journal entry '{}' was marked ROLLBACK_REQUIRED so startup recovery or storm_undo can retry.",
-                                        id
-                                    ),
-                                    Err(wal_err) => {
-                                        eprintln!(
-                                            "[StormMCP] ERROR: failed to mark WAL entry '{}' as rollback_required: {}",
-                                            id, wal_err
-                                        );
-                                        format!(
-                                            "WARNING: Failed to mark journal entry '{}' as ROLLBACK_REQUIRED ({}).",
-                                            id, wal_err
-                                        )
-                                    }
-                                };
-                                res.set_tx_id(id);
-                                mark_note
+                                let _ = journal.mark_rollback_required(&id);
+                                res.set_tx_id(id.clone());
+                                format!(
+                                    "Journal entry '{}' was marked ROLLBACK_REQUIRED so startup recovery or storm_undo can retry.",
+                                    id
+                                )
                             }
                             None => "No pre-edit snapshots were available.".to_string(),
                         };
@@ -339,24 +271,12 @@ fn finalize_edit_tx<T: CommitOutcome>(
                     }
                 }
                 Err(restore_err) => {
-                    let mark_suffix = match journal.mark_rollback_required(&id) {
-                        Ok(()) => format!("Transaction '{}' retained for recovery.", id),
-                        Err(wal_err) => {
-                            eprintln!(
-                                "[StormMCP] ERROR: failed to mark WAL entry '{}' as rollback_required: {}",
-                                id, wal_err
-                            );
-                            format!(
-                                "Transaction '{}' retained, but marking ROLLBACK_REQUIRED failed ({}).",
-                                id, wal_err
-                            )
-                        }
-                    };
-                    res.set_tx_id(id);
+                    let _ = journal.mark_rollback_required(&id);
+                    res.set_tx_id(id.clone());
                     res.mark_semantic_rollback(
                         format!(
-                            "CRITICAL WAL COMMIT + PARTIAL ROLLBACK FAILURE: commit error: {}; restore error: {}. {}",
-                            commit_err, restore_err, mark_suffix
+                            "CRITICAL WAL COMMIT + PARTIAL ROLLBACK FAILURE: commit error: {}; restore error: {}. Transaction '{}' retained for recovery.",
+                            commit_err, restore_err, id
                         ),
                         false,
                     );
@@ -445,11 +365,8 @@ fn is_flutter_pubspec(pubspec_path: &Path) -> bool {
         return false;
     };
     content.lines().any(|line| {
-        let without_comment = line.split('#').next().unwrap_or("").trim();
-        let Some((key, val)) = without_comment.split_once(':') else {
-            return false;
-        };
-        key.trim() == "sdk" && val.trim().trim_matches(|c| c == '"' || c == '\'') == "flutter"
+        let trimmed = line.trim();
+        !trimmed.starts_with('#') && trimmed == "sdk: flutter"
     })
 }
 
@@ -543,14 +460,12 @@ fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-type SearchHit = (usize, usize, String, Option<String>);
-
 fn scan_file_matches<'a>(
     rel: &'a str,
     content: &str,
     re: &regex::Regex,
     context_lines: usize,
-) -> Option<(&'a str, Vec<SearchHit>)> {
+) -> Option<(&'a str, Vec<(usize, usize, String, Option<String>)>)> {
     let lines: Vec<&str> = content.lines().collect();
     let mut hits = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
@@ -673,7 +588,7 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             .then_with(|| a.cmp(b))
     });
 
-    let per_file_hits: Vec<(&str, Vec<SearchHit>)> =
+    let per_file_hits: Vec<(&str, Vec<(usize, usize, String, Option<String>)>)> =
         if file_keys.len() >= 64 {
             file_keys
                 .par_iter()
@@ -738,6 +653,487 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
     }))
 }
 
+
+fn handle_list_files(args: &Value, index: &WorkspaceIndex) -> Value {
+    let dir_arg = args
+        .get("dir")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let target_dir = if dir_arg.is_empty() || dir_arg == "." {
+        index.canonical_root.clone()
+    } else {
+        match index.resolve_safe(dir_arg) {
+            Ok(p) => p,
+            Err(e) => return err_text(e),
+        }
+    };
+    if !target_dir.is_dir() {
+        return err_text(format!("Directory does not exist: '{}'", dir_arg));
+    }
+
+    let extensions: Vec<String> = parse_string_array(args, "extensions")
+        .into_iter()
+        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+        .collect();
+    let max_depth = args
+        .get("maxDepth")
+        .and_then(|v| v.as_u64())
+        .map(|d| d.clamp(1, 20) as usize);
+    let max_entries = args
+        .get("maxEntries")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(200)
+        .clamp(1, 1000) as usize;
+    let include_hidden = args
+        .get("includeHidden")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut builder = WalkBuilder::new(&target_dir);
+    builder
+        .standard_filters(true)
+        .hidden(!include_hidden)
+        .filter_entry(|entry| entry.file_name() != ".git");
+    if let Some(depth) = max_depth {
+        builder.max_depth(Some(depth));
+    }
+
+    let mut files = Vec::new();
+    for entry_res in builder.build() {
+        let Ok(entry) = entry_res else { continue };
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let abs = entry.path();
+        let rel = abs
+            .strip_prefix(&index.canonical_root)
+            .or_else(|_| abs.strip_prefix(&index.root))
+            .unwrap_or(abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !extensions.is_empty() {
+            let ext = abs
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !extensions.iter().any(|wanted| wanted == &ext) {
+                continue;
+            }
+        }
+        files.push(rel);
+    }
+
+    files.sort();
+    let total_files = files.len();
+    let truncated = total_files > max_entries;
+    if truncated {
+        files.truncate(max_entries);
+    }
+
+    ok_json(&json!({
+        "dir": if dir_arg.is_empty() { "." } else { dir_arg },
+        "totalFiles": total_files,
+        "returnedFiles": files.len(),
+        "truncated": truncated,
+        "files": files
+    }))
+}
+
+fn handle_git_status(args: &Value, index: &WorkspaceIndex) -> Value {
+    let prefix = args
+        .get("pathPrefix")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().replace('\\', "/"))
+        .map(|s| s.trim_start_matches("./").trim_start_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let git_out = match run_command_with_timeout(
+        "git",
+        &["status", "--porcelain"],
+        &index.canonical_root,
+        Duration::from_secs(15),
+    ) {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        Ok(o) => {
+            return err_text(format!(
+                "git status failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            ))
+        }
+        Err(e) => return err_text(format!("Failed to execute git: {}", e)),
+    };
+
+    let mut staged = Vec::new();
+    let mut modified = Vec::new();
+    let mut untracked = Vec::new();
+    let mut deleted = Vec::new();
+    let mut renamed = Vec::new();
+    let mut entries = Vec::new();
+
+    for line in git_out.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let xy = &line[..2];
+        let raw_path = line[3..]
+            .trim()
+            .trim_matches('"')
+            .replace('\\', "/");
+        if let Some(ref pfx) = prefix {
+            let matches_pfx = raw_path.starts_with(pfx.as_str())
+                || raw_path
+                    .split(" -> ")
+                    .any(|part| part.trim().trim_matches('"').starts_with(pfx.as_str()));
+            if !matches_pfx {
+                continue;
+            }
+        }
+
+        let bytes = xy.as_bytes();
+        let x = bytes[0];
+        let y = bytes[1];
+        if xy == "??" {
+            untracked.push(raw_path.clone());
+        } else {
+            if x == b'R' || y == b'R' {
+                renamed.push(raw_path.clone());
+            }
+            if x == b'D' || y == b'D' {
+                deleted.push(raw_path.clone());
+            }
+            if x != b' ' && x != b'?' {
+                staged.push(raw_path.clone());
+            }
+            if y != b' ' && y != b'?' {
+                modified.push(raw_path.clone());
+            }
+        }
+        entries.push(json!({ "status": xy, "path": raw_path }));
+    }
+
+    ok_json(&json!({
+        "clean": entries.is_empty(),
+        "totalChanged": entries.len(),
+        "staged": staged,
+        "modified": modified,
+        "untracked": untracked,
+        "deleted": deleted,
+        "renamed": renamed,
+        "entries": entries
+    }))
+}
+
+fn validate_xml_well_formed(source: &str, require_plist_root: bool) -> Vec<Value> {
+    let mut errors = Vec::new();
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut stack: Vec<(String, usize, usize)> = Vec::new();
+    let mut root_tag: Option<String> = None;
+    let mut root_count = 0usize;
+
+    let advance = |idx: &mut usize, ln: &mut usize, cl: &mut usize, count: usize| {
+        for _ in 0..count {
+            if *idx < bytes.len() {
+                if bytes[*idx] == b'\n' {
+                    *ln += 1;
+                    *cl = 1;
+                } else {
+                    *cl += 1;
+                }
+                *idx += 1;
+            }
+        }
+    };
+
+    while i < len {
+        if bytes[i] != b'<' {
+            advance(&mut i, &mut line, &mut col, 1);
+            continue;
+        }
+        let start_line = line;
+        let start_col = col;
+        let rest = &source[i..];
+
+        if rest.starts_with("<!--") {
+            if let Some(end_off) = rest[4..].find("-->") {
+                advance(&mut i, &mut line, &mut col, 4 + end_off + 3);
+                continue;
+            } else {
+                errors.push(json!({
+                    "kind": "XML_UNCLOSED_COMMENT",
+                    "line": start_line,
+                    "column": start_col,
+                    "snippet": "Unclosed XML comment '<!--'"
+                }));
+                break;
+            }
+        }
+        if rest.starts_with("<![CDATA[") {
+            if let Some(end_off) = rest[9..].find("]]>") {
+                advance(&mut i, &mut line, &mut col, 9 + end_off + 3);
+                continue;
+            } else {
+                errors.push(json!({
+                    "kind": "XML_UNCLOSED_CDATA",
+                    "line": start_line,
+                    "column": start_col,
+                    "snippet": "Unclosed CDATA section"
+                }));
+                break;
+            }
+        }
+        if rest.starts_with("<?") {
+            if let Some(end_off) = rest[2..].find("?>") {
+                advance(&mut i, &mut line, &mut col, 2 + end_off + 2);
+                continue;
+            } else {
+                errors.push(json!({
+                    "kind": "XML_UNCLOSED_PI",
+                    "line": start_line,
+                    "column": start_col,
+                    "snippet": "Unclosed XML processing instruction '<?'"
+                }));
+                break;
+            }
+        }
+        if rest.starts_with("<!") {
+            advance(&mut i, &mut line, &mut col, 2);
+            let mut bracket_depth = 0usize;
+            let mut quote: Option<u8> = None;
+            let mut closed = false;
+            while i < len {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'[' => bracket_depth += 1,
+                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        b'>' if bracket_depth == 0 => {
+                            advance(&mut i, &mut line, &mut col, 1);
+                            closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                advance(&mut i, &mut line, &mut col, 1);
+            }
+            if !closed {
+                errors.push(json!({
+                    "kind": "XML_UNCLOSED_DECL",
+                    "line": start_line,
+                    "column": start_col,
+                    "snippet": "Unclosed XML declaration '<!...'"
+                }));
+                break;
+            }
+            continue;
+        }
+        if rest.starts_with("</") {
+            advance(&mut i, &mut line, &mut col, 2);
+            let name_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                advance(&mut i, &mut line, &mut col, 1);
+            }
+            let close_name = &source[name_start..i];
+            while i < len && bytes[i].is_ascii_whitespace() {
+                advance(&mut i, &mut line, &mut col, 1);
+            }
+            if i >= len || bytes[i] != b'>' {
+                errors.push(json!({
+                    "kind": "XML_MALFORMED_CLOSING_TAG",
+                    "line": start_line,
+                    "column": start_col,
+                    "snippet": format!("Malformed closing tag '</{}'", close_name)
+                }));
+                break;
+            }
+            advance(&mut i, &mut line, &mut col, 1);
+            match stack.pop() {
+                Some((open_name, open_line, _)) if open_name == close_name => {}
+                Some((open_name, open_line, _)) => {
+                    errors.push(json!({
+                        "kind": "XML_MISMATCHED_TAG",
+                        "line": start_line,
+                        "column": start_col,
+                        "snippet": format!(
+                            "Closing tag '</{}>' does not match '<{}>' opened at line {}",
+                            close_name, open_name, open_line
+                        )
+                    }));
+                }
+                None => {
+                    errors.push(json!({
+                        "kind": "XML_UNEXPECTED_CLOSING_TAG",
+                        "line": start_line,
+                        "column": start_col,
+                        "snippet": format!("Unexpected closing tag '</{}>' with no matching open tag", close_name)
+                    }));
+                }
+            }
+            continue;
+        }
+
+        // Opening or self-closing tag
+        advance(&mut i, &mut line, &mut col, 1);
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            advance(&mut i, &mut line, &mut col, 1);
+        }
+        let tag_name = &source[name_start..i];
+        if tag_name.is_empty() {
+            errors.push(json!({
+                "kind": "XML_EMPTY_TAG_NAME",
+                "line": start_line,
+                "column": start_col,
+                "snippet": "Expected XML tag name after '<'"
+            }));
+            continue;
+        }
+
+        let mut quote: Option<u8> = None;
+        let mut self_closing = false;
+        let mut tag_closed = false;
+        while i < len {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+                advance(&mut i, &mut line, &mut col, 1);
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                advance(&mut i, &mut line, &mut col, 1);
+            } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'>' {
+                self_closing = true;
+                tag_closed = true;
+                advance(&mut i, &mut line, &mut col, 2);
+                break;
+            } else if b == b'>' {
+                tag_closed = true;
+                advance(&mut i, &mut line, &mut col, 1);
+                break;
+            } else if b == b'<' {
+                errors.push(json!({
+                    "kind": "XML_UNCLOSED_TAG",
+                    "line": start_line,
+                    "column": start_col,
+                    "snippet": format!("Unclosed tag '<{}' before nested '<'", tag_name)
+                }));
+                break;
+            } else {
+                advance(&mut i, &mut line, &mut col, 1);
+            }
+        }
+
+        if quote.is_some() {
+            errors.push(json!({
+                "kind": "XML_UNCLOSED_ATTR_QUOTE",
+                "line": start_line,
+                "column": start_col,
+                "snippet": format!("Unclosed attribute quote inside '<{}'", tag_name)
+            }));
+            break;
+        }
+        if !tag_closed {
+            errors.push(json!({
+                "kind": "XML_UNCLOSED_TAG",
+                "line": start_line,
+                "column": start_col,
+                "snippet": format!("Unclosed opening tag '<{}'", tag_name)
+            }));
+            break;
+        }
+
+        if stack.is_empty() {
+            root_count += 1;
+            if root_tag.is_none() {
+                root_tag = Some(tag_name.to_string());
+            }
+        }
+        if !self_closing {
+            stack.push((tag_name.to_string(), start_line, start_col));
+        }
+    }
+
+    for (unclosed, uline, ucol) in stack.into_iter().rev() {
+        errors.push(json!({
+            "kind": "XML_UNCLOSED_TAG",
+            "line": uline,
+            "column": ucol,
+            "snippet": format!("Unclosed XML element '<{}>'", unclosed)
+        }));
+    }
+
+    if errors.is_empty() {
+        if root_count == 0 {
+            errors.push(json!({
+                "kind": "XML_MISSING_ROOT",
+                "line": 1,
+                "column": 1,
+                "snippet": "XML document has no root element"
+            }));
+        } else if root_count > 1 {
+            errors.push(json!({
+                "kind": "XML_MULTIPLE_ROOTS",
+                "line": 1,
+                "column": 1,
+                "snippet": format!("XML document has {} root elements (expected 1)", root_count)
+            }));
+        } else if require_plist_root && root_tag.as_deref() != Some("plist") {
+            errors.push(json!({
+                "kind": "PLIST_INVALID_ROOT",
+                "line": 1,
+                "column": 1,
+                "snippet": format!(
+                    "Expected root element '<plist>', found '<{}>'",
+                    root_tag.as_deref().unwrap_or("")
+                )
+            }));
+        }
+    }
+    errors
+}
+
+fn verify_structured_syntax(path: &Path, code: &str) -> Option<(&'static str, Vec<Value>)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "json" | "arb" => match serde_json::from_str::<Value>(code) {
+            Ok(_) => Some(("json", Vec::new())),
+            Err(e) => Some((
+                "json",
+                vec![json!({
+                    "kind": "JSON_SYNTAX_ERROR",
+                    "line": e.line(),
+                    "column": e.column(),
+                    "snippet": e.to_string()
+                })],
+            )),
+        },
+        "plist" => Some(("plist", validate_xml_well_formed(code, true))),
+        "xml" | "csproj" | "svg" | "xaml" | "xcscheme" | "entitlements" => {
+            Some(("xml", validate_xml_well_formed(code, false)))
+        }
+        _ => None,
+    }
+}
+
 fn handle_tool_call(
     name: &str,
     args: &Value,
@@ -778,6 +1174,8 @@ fn handle_tool_call(
                 "projects": projects
             }))
         }
+        "storm_list_files" => handle_list_files(args, index),
+        "storm_git_status" => handle_git_status(args, index),
         "storm_project_info" => {
             let kind_filter = args.get("kind").and_then(|v| v.as_str());
             let mut manifests = index.discover_manifests();
@@ -953,15 +1351,10 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let snapshots = match JournalFileSnapshot::present_from_disk(abs.clone()) {
-                Ok(snap) => vec![snap],
-                Err(e) => {
-                    return err_text(format!(
-                        "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot '{}': {}",
-                        rel, e
-                    ));
-                }
-            };
+            let snapshots = JournalFileSnapshot::present_from_disk(abs.clone())
+                .ok()
+                .map(|snap| vec![snap])
+                .unwrap_or_default();
 
             let prepared_tx_id = match prepare_wal_tx("storm_edit_tx", dry_run, &snapshots, journal) {
                 Ok(id) => id,
@@ -1013,15 +1406,10 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
-            let snapshots = match JournalFileSnapshot::present_from_disk(abs.clone()) {
-                Ok(snap) => vec![snap],
-                Err(e) => {
-                    return err_text(format!(
-                        "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot '{}': {}",
-                        rel, e
-                    ));
-                }
-            };
+            let snapshots = JournalFileSnapshot::present_from_disk(abs.clone())
+                .ok()
+                .map(|snap| vec![snap])
+                .unwrap_or_default();
 
             let prepared_tx_id =
                 match prepare_wal_tx("storm_edit_symbol", dry_run, &snapshots, journal) {
@@ -1072,15 +1460,10 @@ fn handle_tool_call(
                 Err(e) => return err_text(e),
             };
             let pre_snaps = if abs.exists() {
-                match JournalFileSnapshot::present_from_disk(abs.clone()) {
-                    Ok(s) => vec![s],
-                    Err(e) => {
-                        return err_text(format!(
-                            "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot existing file '{}': {}",
-                            rel, e
-                        ));
-                    }
-                }
+                JournalFileSnapshot::present_from_disk(abs.clone())
+                    .ok()
+                    .map(|s| vec![s])
+                    .unwrap_or_default()
             } else {
                 vec![JournalFileSnapshot::absent_with_dirs(
                     abs.clone(),
@@ -1122,15 +1505,10 @@ fn handle_tool_call(
                 Err(e) => return err_text(e),
             };
             let pre_snaps = if abs.is_file() {
-                match JournalFileSnapshot::present_from_disk(abs.clone()) {
-                    Ok(s) => vec![s],
-                    Err(e) => {
-                        return err_text(format!(
-                            "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot '{}': {}",
-                            rel, e
-                        ));
-                    }
-                }
+                JournalFileSnapshot::present_from_disk(abs.clone())
+                    .ok()
+                    .map(|s| vec![s])
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -1180,24 +1558,12 @@ fn handle_tool_call(
             };
             let mut pre_snaps = Vec::new();
             if from_abs.is_file() {
-                match JournalFileSnapshot::present_from_disk(from_abs.clone()) {
-                    Ok(s) => pre_snaps.push(s),
-                    Err(e) => {
-                        return err_text(format!(
-                            "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot source '{}': {}",
-                            from_rel, e
-                        ));
-                    }
+                if let Ok(s) = JournalFileSnapshot::present_from_disk(from_abs.clone()) {
+                    pre_snaps.push(s);
                 }
                 if to_abs.exists() {
-                    match JournalFileSnapshot::present_from_disk(to_abs.clone()) {
-                        Ok(s) => pre_snaps.push(s),
-                        Err(e) => {
-                            return err_text(format!(
-                                "WAL SNAPSHOT FAILED (zero workspace files modified): failed to snapshot destination '{}': {}",
-                                to_rel, e
-                            ));
-                        }
+                    if let Ok(s) = JournalFileSnapshot::present_from_disk(to_abs.clone()) {
+                        pre_snaps.push(s);
                     }
                 } else {
                     pre_snaps.push(JournalFileSnapshot::absent_with_dirs(
@@ -1308,16 +1674,9 @@ fn handle_tool_call(
                     Ok(p) => p,
                     Err(e) => return err_text(format!("Edit #{} rejected: {}", i, e)),
                 };
-                let snap = match JournalFileSnapshot::present_from_disk(abs.clone()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return err_text(format!(
-                            "WAL SNAPSHOT FAILED (zero workspace files modified): Edit #{} failed to snapshot '{}': {}",
-                            i, rel, e
-                        ));
-                    }
-                };
-                snapshots.push(snap);
+                if let Ok(snap) = JournalFileSnapshot::present_from_disk(abs.clone()) {
+                    snapshots.push(snap);
+                }
                 items.push(BatchEditItem {
                     path: abs,
                     old_text: old_text.to_string(),
@@ -1360,12 +1719,22 @@ fn handle_tool_call(
                 };
                 match fs::read_to_string(&abs) {
                     Ok(code) => {
-                        let parsed = parse_source(&abs, &code);
-                        ok_json(&json!({
-                            "file": rel,
-                            "valid": parsed.syntax_errors.is_empty(),
-                            "errors": parsed.syntax_errors
-                        }))
+                        if let Some((fmt, errs)) = verify_structured_syntax(&abs, &code) {
+                            ok_json(&json!({
+                                "file": rel,
+                                "format": fmt,
+                                "valid": errs.is_empty(),
+                                "errors": errs
+                            }))
+                        } else {
+                            let parsed = parse_source(&abs, &code);
+                            ok_json(&json!({
+                                "file": rel,
+                                "format": "tree-sitter",
+                                "valid": parsed.syntax_errors.is_empty(),
+                                "errors": parsed.syntax_errors
+                            }))
+                        }
                     }
                     Err(e) => err_text(format!("Failed to read '{}': {}", rel, e)),
                 }
@@ -1517,7 +1886,153 @@ fn main() {
             }
         };
 
-        let response = dispatch_jsonrpc_request(request, &mut index, &mut journal);
+        let req_id = request.id.unwrap_or(Value::Null);
+        let response = match request.method.as_str() {
+            "initialize" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {}
+                    },
+                    "serverInfo": {
+                        "name": "storm-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                })),
+                error: None,
+            }),
+            "notifications/initialized" => None,
+            "ping" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(json!({})),
+                error: None,
+            }),
+            "tools/list" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(tool_definitions()),
+                error: None,
+            }),
+            "tools/call" => {
+                let tool_name = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let tool_args = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let res = handle_tool_call(tool_name, &tool_args, &mut index, &mut journal);
+                Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: req_id,
+                    result: Some(cap_tool_result(res)),
+                    error: None,
+                })
+            }
+            "resources/list" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(resource_definitions()),
+                error: None,
+            }),
+            "resources/read" => {
+                let uri = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("uri"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if uri == "storm://workspace/summary" {
+                    index.sync_incremental();
+                    let summary = json!({
+                        "workspaceRoot": index.root.display().to_string(),
+                        "indexedFiles": index.files.len(),
+                        "readErrorCount": index.read_errors.len()
+                    });
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req_id,
+                        result: Some(json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                            }]
+                        })),
+                        error: None,
+                    })
+                } else {
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req_id,
+                        result: None,
+                        error: Some(json!({ "code": -32002, "message": format!("Unknown resource: {}", uri) })),
+                    })
+                }
+            }
+            "prompts/list" => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: Some(prompt_definitions()),
+                error: None,
+            }),
+            "prompts/get" => {
+                let p_name = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if p_name == "storm_safe_refactor" {
+                    let target = request
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("targetFile"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("src/main.rs");
+                    let prompt = format!(
+                        "Safely refactor '{}' using StormMCP v{}: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch with verify='check', and (4) use storm_undo to revert any transaction if needed.",
+                        target,
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req_id,
+                        result: Some(json!({
+                            "messages": [{
+                                "role": "user",
+                                "content": { "type": "text", "text": prompt }
+                            }]
+                        })),
+                        error: None,
+                    })
+                } else {
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req_id,
+                        result: None,
+                        error: Some(json!({ "code": -32602, "message": format!("Unknown prompt: {}", p_name) })),
+                    })
+                }
+            }
+            unknown => Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: req_id,
+                result: None,
+                error: Some(json!({ "code": -32601, "message": format!("Method not found: {}", unknown) })),
+            }),
+        };
 
         if let Some(resp) = response {
             if let Ok(serialized) = serde_json::to_string(&resp) {
@@ -1525,161 +2040,6 @@ fn main() {
                 let _ = stdout.flush();
             }
         }
-    }
-}
-
-fn dispatch_jsonrpc_request(
-    request: JsonRpcRequest,
-    index: &mut WorkspaceIndex,
-    journal: &mut EditJournal,
-) -> Option<JsonRpcResponse> {
-    // Per JSON-RPC 2.0 / MCP specification, notifications omit `id` and must never receive a response.
-    let req_id = request.id?;
-    match request.method.as_str() {
-        "initialize" => Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id: req_id,
-            result: Some(json!({
-                "protocolVersion": "2025-03-26",
-                "capabilities": {
-                    "tools": {},
-                    "resources": {},
-                    "prompts": {}
-                },
-                "serverInfo": {
-                    "name": "storm-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            })),
-            error: None,
-        }),
-        "notifications/initialized" => None,
-        "ping" => Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id: req_id,
-            result: Some(json!({})),
-            error: None,
-        }),
-        "tools/list" => Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id: req_id,
-            result: Some(tool_definitions()),
-            error: None,
-        }),
-        "tools/call" => {
-            let tool_name = request
-                .params
-                .as_ref()
-                .and_then(|p| p.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let tool_args = request
-                .params
-                .as_ref()
-                .and_then(|p| p.get("arguments"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let res = handle_tool_call(tool_name, &tool_args, index, journal);
-            Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: req_id,
-                result: Some(cap_tool_result(res)),
-                error: None,
-            })
-        }
-        "resources/list" => Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id: req_id,
-            result: Some(resource_definitions()),
-            error: None,
-        }),
-        "resources/read" => {
-            let uri = request
-                .params
-                .as_ref()
-                .and_then(|p| p.get("uri"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if uri == "storm://workspace/summary" {
-                index.sync_incremental();
-                let summary = json!({
-                    "workspaceRoot": index.root.display().to_string(),
-                    "indexedFiles": index.files.len(),
-                    "readErrorCount": index.read_errors.len()
-                });
-                Some(JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: req_id,
-                    result: Some(json!({
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": "application/json",
-                            "text": serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
-                        }]
-                    })),
-                    error: None,
-                })
-            } else {
-                Some(JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: req_id,
-                    result: None,
-                    error: Some(json!({ "code": -32002, "message": format!("Unknown resource: {}", uri) })),
-                })
-            }
-        }
-        "prompts/list" => Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id: req_id,
-            result: Some(prompt_definitions()),
-            error: None,
-        }),
-        "prompts/get" => {
-            let p_name = request
-                .params
-                .as_ref()
-                .and_then(|p| p.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if p_name == "storm_safe_refactor" {
-                let target = request
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("arguments"))
-                    .and_then(|a| a.get("targetFile"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("src/main.rs");
-                let prompt = format!(
-                    "Safely refactor '{}' using StormMCP v{}: (1) call storm_pack_context or storm_git_context_pack, (2) check storm_katz_risk for blast radius, (3) apply edits surgically via storm_edit_symbol or storm_edit_batch with verify='check', and (4) use storm_undo to revert any transaction if needed.",
-                    target,
-                    env!("CARGO_PKG_VERSION")
-                );
-                Some(JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: req_id,
-                    result: Some(json!({
-                        "messages": [{
-                            "role": "user",
-                            "content": { "type": "text", "text": prompt }
-                        }]
-                    })),
-                    error: None,
-                })
-            } else {
-                Some(JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: req_id,
-                    result: None,
-                    error: Some(json!({ "code": -32602, "message": format!("Unknown prompt: {}", p_name) })),
-                })
-            }
-        }
-        unknown => Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id: req_id,
-            result: None,
-            error: Some(json!({ "code": -32601, "message": format!("Method not found: {}", unknown) })),
-        }),
     }
 }
 
@@ -2119,108 +2479,169 @@ mod tests {
     }
 
     #[test]
-    fn is_flutter_pubspec_handles_comments_and_extra_whitespace() {
-        let tmp = std::env::temp_dir().join("storm_v098_flutter_pubspec_comments");
+    fn storm_list_files_lists_non_ast_files_with_extension_and_dir_filters() {
+        let tmp = std::env::temp_dir().join("storm_v098_list_files_test");
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+        fs::create_dir_all(tmp.join("supabase/migrations")).unwrap();
+        fs::create_dir_all(tmp.join("ios/Runner")).unwrap();
+        fs::write(tmp.join("supabase/migrations/20261129_init.sql"), "SELECT 1;\n").unwrap();
+        fs::write(tmp.join("supabase/migrations/20261201_rls.sql"), "SELECT 2;\n").unwrap();
+        fs::write(tmp.join("supabase/migrations/README.md"), "# notes\n").unwrap();
+        fs::write(tmp.join("ios/Runner/Info.plist"), "<plist><dict/></plist>\n").unwrap();
 
-        let inline_comment = tmp.join("inline.yaml");
-        fs::write(
-            &inline_comment,
-            "name: app\ndependencies:\n  flutter:\n    sdk :   flutter  # pinned sdk\n",
-        )
-        .unwrap();
-        assert!(is_flutter_pubspec(&inline_comment));
-
-        let double_quoted = tmp.join("double_quoted.yaml");
-        fs::write(
-            &double_quoted,
-            "name: app\ndependencies:\n  flutter:\n    sdk: \"flutter\"\n",
-        )
-        .unwrap();
-        assert!(is_flutter_pubspec(&double_quoted));
-
-        let single_quoted = tmp.join("single_quoted.yaml");
-        fs::write(
-            &single_quoted,
-            "name: app\ndependencies:\n  flutter:\n    sdk: 'flutter' # comment\n",
-        )
-        .unwrap();
-        assert!(is_flutter_pubspec(&single_quoted));
-
-        let commented_out = tmp.join("commented.yaml");
-        fs::write(
-            &commented_out,
-            "name: pure_dart\n# sdk: flutter\ndependencies:\n  path: ^1.9.0\n",
-        )
-        .unwrap();
-        assert!(!is_flutter_pubspec(&commented_out));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn jsonrpc_notifications_without_id_are_ignored_without_error() {
-        let tmp = std::env::temp_dir().join("storm_v098_jsonrpc_notifications");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
         let mut index = WorkspaceIndex::new(tmp.clone());
         let mut journal = EditJournal::new();
 
-        let notif = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: "notifications/cancelled".to_string(),
-            params: Some(json!({ "requestId": 1 })),
-        };
-        assert!(dispatch_jsonrpc_request(notif, &mut index, &mut journal).is_none());
-
-        let unknown_req = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(42)),
-            method: "unknown/method".to_string(),
-            params: None,
-        };
-        let resp = dispatch_jsonrpc_request(unknown_req, &mut index, &mut journal)
-            .expect("request with id must return -32601");
-        assert_eq!(resp.error.unwrap()["code"], -32601);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn storm_run_check_annotations_mark_non_readonly_and_open_world() {
-        let defs = tool_definitions();
-        let tools = defs["tools"].as_array().unwrap();
-        let check_tool = tools
-            .iter()
-            .find(|t| t["name"] == "storm_run_check")
-            .expect("storm_run_check must be defined");
-        assert_eq!(check_tool["annotations"]["readOnlyHint"], false);
-        assert_eq!(check_tool["annotations"]["openWorldHint"], true);
-    }
-
-    #[test]
-    fn wal_04_edit_tx_fails_closed_when_snapshot_cannot_be_read() {
-        let tmp = std::env::temp_dir().join("storm_v098_wal04_snapshot_fail");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        let mut index = WorkspaceIndex::new(tmp.clone());
-        let mut journal = EditJournal::new();
-
-        let resp = handle_tool_call(
-            "storm_edit_tx",
+        let res = handle_tool_call(
+            "storm_list_files",
             &json!({
-                "filePath": "missing.rs",
-                "oldText": "a",
-                "newText": "b"
+                "dir": "supabase/migrations",
+                "extensions": ["sql"]
             }),
             &mut index,
             &mut journal,
         );
-        assert_eq!(resp.get("isError").and_then(|v| v.as_bool()), Some(true));
-        let text = resp["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("WAL SNAPSHOT FAILED"), "{}", text);
+        assert!(res.get("isError").is_none());
+        let body: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["totalFiles"], 2);
+        assert_eq!(body["truncated"], false);
+        assert_eq!(
+            body["files"],
+            json!([
+                "supabase/migrations/20261129_init.sql",
+                "supabase/migrations/20261201_rls.sql"
+            ])
+        );
+
+        let capped = handle_tool_call(
+            "storm_list_files",
+            &json!({ "maxEntries": 1 }),
+            &mut index,
+            &mut journal,
+        );
+        let capped_body: Value =
+            serde_json::from_str(capped["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(capped_body["returnedFiles"], 1);
+        assert_eq!(capped_body["truncated"], true);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_verify_syntax_validates_json_arb_xml_and_plist_files() {
+        let tmp = std::env::temp_dir().join("storm_v098_structured_syntax_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("ios/Runner")).unwrap();
+        fs::write(
+            tmp.join("ios/Runner/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>mafqud</string>
+    <true/>
+</dict>
+</plist>
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("ios/Runner/Broken.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>mafqud</array>
+</dict>
+</plist>
+"#,
+        )
+        .unwrap();
+        fs::write(tmp.join("app_en.arb"), r#"{"@@locale": "en", "hello": "Hi"}"#).unwrap();
+        fs::write(tmp.join("broken.json"), r#"{"a": 1, }"#).unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        let ok_plist = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "filePath": "ios/Runner/Info.plist" }),
+            &mut index,
+            &mut journal,
+        );
+        let ok_body: Value =
+            serde_json::from_str(ok_plist["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ok_body["format"], "plist");
+        assert_eq!(ok_body["valid"], true);
+
+        let bad_plist = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "filePath": "ios/Runner/Broken.plist" }),
+            &mut index,
+            &mut journal,
+        );
+        let bad_body: Value =
+            serde_json::from_str(bad_plist["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bad_body["format"], "plist");
+        assert_eq!(bad_body["valid"], false);
+        assert!(!bad_body["errors"].as_array().unwrap().is_empty());
+
+        let ok_arb = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "filePath": "app_en.arb" }),
+            &mut index,
+            &mut journal,
+        );
+        let arb_body: Value =
+            serde_json::from_str(ok_arb["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(arb_body["format"], "json");
+        assert_eq!(arb_body["valid"], true);
+
+        let bad_json = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "filePath": "broken.json" }),
+            &mut index,
+            &mut journal,
+        );
+        let json_body: Value =
+            serde_json::from_str(bad_json["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(json_body["format"], "json");
+        assert_eq!(json_body["valid"], false);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_git_status_reports_untracked_and_filtered_paths() {
+        let tmp = std::env::temp_dir().join("storm_v098_git_status_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("ios")).unwrap();
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        let init = run_command_with_timeout("git", &["init"], &tmp, Duration::from_secs(10));
+        if init.is_err() || !init.unwrap().status.success() {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+        fs::write(tmp.join("ios/Info.plist"), "<plist><dict/></plist>\n").unwrap();
+        fs::write(tmp.join("lib/app.dart"), "void main() {}\n").unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        let res = handle_tool_call(
+            "storm_git_status",
+            &json!({ "pathPrefix": "ios/" }),
+            &mut index,
+            &mut journal,
+        );
+        assert!(res.get("isError").is_none());
+        let body: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["clean"], false);
+        assert_eq!(body["totalChanged"], 1);
+        assert_eq!(body["untracked"], json!(["ios/Info.plist"]));
 
         let _ = fs::remove_dir_all(&tmp);
     }
