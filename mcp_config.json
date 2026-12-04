@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "storm-mcp": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "storm-mcp"
+      ]
+    }
+  }
+}

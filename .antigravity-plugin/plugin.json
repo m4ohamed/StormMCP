@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "storm-mcp",
+  "displayName": "StormMCP",
+  "version": "0.9.8",
+  "description": "Native Rust AST intelligence (11 languages), Spectral/Katz architecture audits, token-budgeted 1-hop context packing, and fail-closed WAL atomic editing with undo.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Map this workspace with StormMCP and summarize its architecture, languages, and detected project manifests.",
+    "Run a StormMCP Spectral and Katz risk audit to identify God-Files, high-coupling hotspots, and semantic clones.",
+    "Pack 1-hop context around my target file with StormMCP and apply a syntax-verified atomic symbol edit."
+  ]
+}
