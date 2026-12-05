@@ -558,9 +558,14 @@ async fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
 
 fn scrub_tokens(s: &str) -> String {
     let mut out = s.to_string();
-    while let Some(start) = out.find("x-access-token:") {
+    let mut search_from = 0usize;
+    let marker = "x-access-token:";
+    let replacement = "x-access-token:***";
+    while let Some(rel) = out[search_from..].find(marker) {
+        let start = search_from + rel;
         if let Some(at_rel) = out[start..].find('@') {
-            out.replace_range(start..(start + at_rel), "x-access-token:***");
+            out.replace_range(start..(start + at_rel), replacement);
+            search_from = start + replacement.len();
         } else {
             break;
         }
