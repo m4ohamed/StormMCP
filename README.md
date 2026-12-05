@@ -1,4 +1,4 @@
-# StormMCP (`v0.9.8`)
+# StormMCP (`v0.9.9`)
 
 [![CI & Release](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/m4ohamed/StormMCP/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 

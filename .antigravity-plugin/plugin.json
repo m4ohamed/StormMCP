@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "storm-mcp",
   "displayName": "StormMCP",
-  "version": "0.9.8",
+  "version": "0.9.9",
   "description": "Native Rust AST intelligence (11 languages), Spectral/Katz architecture audits, token-budgeted 1-hop context packing, and fail-closed WAL atomic editing with undo.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

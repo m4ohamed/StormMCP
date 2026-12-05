@@ -190,6 +190,14 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
                     syntax_errors,
                 };
             }
+            if is_shaderlab_document(source) {
+                return ParsedFile {
+                    language: lang,
+                    symbols: Vec::new(),
+                    imports: Vec::new(),
+                    syntax_errors: Vec::new(),
+                };
+            }
         }
 
         let Some(tree) = parser.parse(source, None) else {
@@ -227,6 +235,28 @@ pub fn parse_source(path: &Path, source: &str) -> ParsedFile {
     })
 }
 
+fn starts_with_shaderlab_marker(trimmed: &str, marker: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix(marker) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(char::is_whitespace)
+        || rest.starts_with("//")
+        || rest.starts_with("/*")
+}
+
+fn is_shaderlab_document(source: &str) -> bool {
+    source.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("Shader \"")
+            || starts_with_shaderlab_marker(t, "SubShader")
+            || starts_with_shaderlab_marker(t, "Properties")
+            || starts_with_shaderlab_marker(t, "Fallback")
+            || starts_with_shaderlab_marker(t, "CustomEditor")
+            || starts_with_shaderlab_marker(t, "GLSLPROGRAM")
+    })
+}
+
 /// Extracts `(byte_offset, zero_based_line_offset, slice)` for embedded HLSL/CG blocks
 /// inside Unity ShaderLab `.shader` files (`HLSLPROGRAM`..`ENDHLSL`, `HLSLINCLUDE`..`ENDHLSL`,
 /// `CGPROGRAM`..`ENDCG`, `CGINCLUDE`..`ENDCG`).
@@ -239,15 +269,19 @@ fn extract_shaderlab_hlsl_blocks(source: &str) -> Vec<(usize, usize, &str)> {
         let trimmed = raw_line.trim();
         let next_offset = offset + raw_line.len();
         if let Some((start_byte, start_line, end_marker)) = active_start {
-            if trimmed == end_marker || trimmed.starts_with(end_marker) {
+            if starts_with_shaderlab_marker(trimmed, end_marker) {
                 if offset > start_byte {
                     blocks.push((start_byte, start_line, &source[start_byte..offset]));
                 }
                 active_start = None;
             }
-        } else if trimmed == "HLSLPROGRAM" || trimmed == "HLSLINCLUDE" {
+        } else if starts_with_shaderlab_marker(trimmed, "HLSLPROGRAM")
+            || starts_with_shaderlab_marker(trimmed, "HLSLINCLUDE")
+        {
             active_start = Some((next_offset, line_idx + 1, "ENDHLSL"));
-        } else if trimmed == "CGPROGRAM" || trimmed == "CGINCLUDE" {
+        } else if starts_with_shaderlab_marker(trimmed, "CGPROGRAM")
+            || starts_with_shaderlab_marker(trimmed, "CGINCLUDE")
+        {
             active_start = Some((next_offset, line_idx + 1, "ENDCG"));
         }
         offset = next_offset;
@@ -1247,5 +1281,41 @@ func (s *Server) Start() error {
         let parsed = parse_source(Path::new("src/deep.rs"), &src);
         assert_eq!(parsed.language, SupportedLang::Rust);
         assert!(parsed.symbols.iter().any(|s| s.name == "deep"));
+    }
+
+    #[test]
+    fn shaderlab_without_hlsl_blocks_and_commented_markers_have_no_false_errors() {
+        let pure_shaderlab = r#"Shader "Custom/FallbackOnly" {
+    Properties {
+        _MainTex ("Texture", 2D) = "white" {}
+    }
+    SubShader {
+        UsePass "Universal Render Pipeline/Lit/ForwardLit"
+    }
+    Fallback "Diffuse"
+}
+"#;
+        let p_pure = parse_source(Path::new("Assets/Shaders/FallbackOnly.shader"), pure_shaderlab);
+        assert_eq!(p_pure.language, SupportedLang::Hlsl);
+        assert!(p_pure.syntax_errors.is_empty(), "{:?}", p_pure.syntax_errors);
+
+        let commented_blocks = r#"Shader "Custom/CommentedMarkers" {
+    SubShader {
+        Pass {
+            CGPROGRAM // vertex + fragment
+            float4 FragMain() : SV_Target {
+                return float4(1.0, 1.0, 1.0, 1.0);
+            }
+            ENDCG // end pass
+        }
+    }
+}
+"#;
+        let p_comm = parse_source(
+            Path::new("Assets/Shaders/CommentedMarkers.shader"),
+            commented_blocks,
+        );
+        assert!(p_comm.syntax_errors.is_empty(), "{:?}", p_comm.syntax_errors);
+        assert!(p_comm.symbols.iter().any(|s| s.name == "FragMain" && s.kind == "fn"));
     }
 }

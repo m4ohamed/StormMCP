@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use storm_ast::parse_source;
 use storm_editor::{
+    JournalHealth,
     apply_create_file, apply_delete_file, apply_rename_file, apply_symbol_replace,
     apply_transactional_batch, apply_transactional_replace, collect_missing_parent_dirs,
     restore_files, BatchEditItem, BatchTxResult, EditJournal, JournalFileSnapshot, TxEditResult,
@@ -134,6 +135,15 @@ fn err_json<T: Serialize>(value: &T) -> Value {
             "text": serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
         }]
     })
+}
+
+fn wal_health_label(health: &JournalHealth) -> &'static str {
+    match health {
+        JournalHealth::Healthy => "healthy",
+        JournalHealth::RecoveryRequired { .. } => "recovery_required",
+        JournalHealth::StorageFailure { .. } => "storage_failure",
+        JournalHealth::Corrupted { .. } => "corrupted",
+    }
 }
 
 fn prepare_wal_tx(
@@ -454,6 +464,8 @@ fn is_flutter_pubspec(pubspec_path: &Path) -> bool {
     })
 }
 
+const UNITY_MISSING_CSPROJ_HINT: &str = "Unity project detected (Assets/ + ProjectSettings/) without generated .csproj/.sln files. Regenerate project files in Unity Editor (Edit > Preferences > External Tools > Regenerate project files) to enable dotnet_build semantic checks; until then, use verify='syntax' (Tree-Sitter AST only; verify C# using directives manually).";
+
 fn has_dotnet_project(root: &Path) -> bool {
     let Ok(entries) = fs::read_dir(root) else {
         return false;
@@ -462,19 +474,41 @@ fn has_dotnet_project(root: &Path) -> bool {
         e.path()
             .extension()
             .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("csproj") || ext.eq_ignore_ascii_case("sln"))
-            .unwrap_or(false)
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("csproj") || ext.eq_ignore_ascii_case("sln")
+            })
     })
+}
+
+fn is_unity_project_without_csproj(root: &Path) -> bool {
+    if has_dotnet_project(root) {
+        return false;
+    }
+    if root.join("Assets").is_dir() && root.join("ProjectSettings").is_dir() {
+        return true;
+    }
+    root.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("Assets"))
+        && root
+            .parent()
+            .is_some_and(|p| p.join("ProjectSettings").is_dir() && !has_dotnet_project(p))
 }
 
 fn run_semantic_gate(root: &Path, args: &Value) -> Result<String, String> {
     let preset = match args.get("checkPreset").and_then(|v| v.as_str()) {
         Some(p) => p,
         None => detect_check_preset(root).ok_or_else(|| {
-            "verify='check' could not auto-detect a checker preset; pass checkPreset explicitly."
-                .to_string()
+            if is_unity_project_without_csproj(root) {
+                UNITY_MISSING_CSPROJ_HINT.to_string()
+            } else {
+                "verify='check' could not auto-detect a checker preset; pass checkPreset explicitly."
+                    .to_string()
+            }
         })?,
     };
+    if preset == "dotnet_build" && is_unity_project_without_csproj(root) {
+        return Err(UNITY_MISSING_CSPROJ_HINT.to_string());
+    }
     let Some((prog, cmd_args)) = preset_command(preset) else {
         return Err(format!("Unsupported checkPreset: '{}'", preset));
     };
@@ -1923,6 +1957,9 @@ fn handle_tool_call(
             let Some((prog, cmd_args)) = preset_command(preset) else {
                 return err_text(format!("Unsupported preset: '{}'", preset));
             };
+            if preset == "dotnet_build" && is_unity_project_without_csproj(&index.root) {
+                return err_text(UNITY_MISSING_CSPROJ_HINT);
+            }
             match run_command_with_timeout(prog, cmd_args, &index.root, timeout) {
                 Ok(out) => ok_json(&json!({
                     "preset": preset,
@@ -1944,20 +1981,57 @@ fn handle_tool_call(
             }
             index.set_root(new_root);
             *journal = EditJournal::for_workspace(&index.canonical_root);
+            let wal_error = journal.ensure_write_allowed().err();
+            let wal_locked = wal_error.is_some();
+            if let Some(ref err) = wal_error {
+                eprintln!(
+                    "[StormMCP v{}] WAL LOCKED after workspace switch to '{}': {}",
+                    env!("CARGO_PKG_VERSION"),
+                    index.root.display(),
+                    err
+                );
+            }
             ok_json(&json!({
                 "workspaceRoot": index.root.display().to_string(),
-                "indexedFiles": index.files.len()
+                "indexedFiles": index.files.len(),
+                "walHealth": wal_health_label(journal.health()),
+                "walLocked": wal_locked,
+                "walError": wal_error
             }))
         }
         other => err_text(format!("Unknown tool: '{}'", other)),
     }
 }
 
+fn resolve_startup_root(arg: Option<String>, cwd: PathBuf) -> PathBuf {
+    let Some(raw) = arg else {
+        return cwd;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (trimmed.contains("${") && trimmed.contains('}')) {
+        eprintln!(
+            "[StormMCP] Ignoring unexpanded workspace placeholder '{}'; falling back to cwd: {}",
+            trimmed,
+            cwd.display()
+        );
+        return cwd;
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.is_dir() {
+        candidate
+    } else {
+        eprintln!(
+            "[StormMCP] Startup path '{}' does not exist; falling back to cwd: {}",
+            trimmed,
+            cwd.display()
+        );
+        cwd
+    }
+}
+
 fn main() {
-    let root = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = resolve_startup_root(std::env::args().nth(1), cwd);
 
     eprintln!(
         "[StormMCP v{}] Indexing workspace: {}",
@@ -2887,6 +2961,137 @@ mod tests {
         assert_eq!(body["clean"], false);
         assert_eq!(body["totalChanged"], 1);
         assert_eq!(body["untracked"], json!(["ios/Info.plist"]));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_startup_root_ignores_unexpanded_placeholders_and_missing_dirs() {
+        let tmp = std::env::temp_dir().join("storm_v099_startup_root_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(
+            resolve_startup_root(Some("${workspaceFolder}".to_string()), tmp.clone()),
+            tmp
+        );
+        assert_eq!(
+            resolve_startup_root(Some("/nonexistent_storm_dir_v099".to_string()), tmp.clone()),
+            tmp
+        );
+        assert_eq!(
+            resolve_startup_root(Some(tmp.to_string_lossy().to_string()), PathBuf::from(".")),
+            tmp
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unity_project_without_csproj_returns_actionable_check_hint() {
+        let tmp = std::env::temp_dir().join("storm_v099_unity_hint_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Assets/Scripts")).unwrap();
+        fs::create_dir_all(tmp.join("ProjectSettings")).unwrap();
+
+        assert!(is_unity_project_without_csproj(&tmp));
+        assert!(is_unity_project_without_csproj(&tmp.join("Assets")));
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+        let resp = handle_tool_call(
+            "storm_run_check",
+            &json!({ "preset": "dotnet_build" }),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(resp.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let text = resp["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Unity project detected"), "{}", text);
+
+        // Once a .csproj exists, it is no longer missing csproj.
+        fs::write(tmp.join("Assembly-CSharp.csproj"), "<Project />").unwrap();
+        assert!(!is_unity_project_without_csproj(&tmp));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_set_workspace_reports_wal_health_and_locked_journal_blocks_all_write_tools() {
+        let tmp = std::env::temp_dir().join("storm_v099_wal_matrix_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let file_a = tmp.join("src/lib.rs");
+        fs::write(&file_a, "pub fn alpha() -> i32 { 1 }\n").unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        // 1. storm_set_workspace reports healthy WAL observability fields.
+        let sw = handle_tool_call(
+            "storm_set_workspace",
+            &json!({ "path": tmp.to_string_lossy().to_string() }),
+            &mut index,
+            &mut journal,
+        );
+        assert!(sw.get("isError").is_none());
+        let sw_body: Value =
+            serde_json::from_str(sw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sw_body["walHealth"].as_str(), Some("healthy"));
+        assert_eq!(sw_body["walLocked"].as_bool(), Some(false));
+        assert!(sw_body["walError"].is_null());
+
+        // 2. Corrupted WAL locks ALL 6 write tools regardless of tool type.
+        let corrupt_wal = tmp.join("corrupted_wal.json");
+        fs::write(&corrupt_wal, "{ not valid json").unwrap();
+        let mut locked_journal = EditJournal::with_storage(corrupt_wal);
+        assert_eq!(wal_health_label(locked_journal.health()), "corrupted");
+        assert!(!locked_journal.is_write_allowed());
+
+        let write_calls: Vec<(&str, Value)> = vec![
+            (
+                "storm_edit_tx",
+                json!({ "filePath": "src/lib.rs", "oldText": "1", "newText": "2" }),
+            ),
+            (
+                "storm_edit_symbol",
+                json!({
+                    "filePath": "src/lib.rs",
+                    "symbolName": "alpha",
+                    "newCode": "pub fn alpha() -> i32 { 2 }"
+                }),
+            ),
+            (
+                "storm_edit_batch",
+                json!({
+                    "edits": [{ "filePath": "src/lib.rs", "oldText": "1", "newText": "2" }]
+                }),
+            ),
+            (
+                "storm_create_file",
+                json!({ "filePath": "src/new.rs", "content": "pub fn beta() {}\n" }),
+            ),
+            ("storm_delete_file", json!({ "filePath": "src/lib.rs" })),
+            (
+                "storm_rename_file",
+                json!({ "fromPath": "src/lib.rs", "toPath": "src/moved.rs" }),
+            ),
+        ];
+
+        for (tool_name, args) in write_calls {
+            let resp = handle_tool_call(tool_name, &args, &mut index, &mut locked_journal);
+            assert_eq!(
+                resp.get("isError").and_then(|v| v.as_bool()),
+                Some(true),
+                "{} must fail closed when WAL is corrupted",
+                tool_name
+            );
+        }
+        // Original file must remain completely untouched.
+        assert_eq!(
+            fs::read_to_string(&file_a).unwrap(),
+            "pub fn alpha() -> i32 { 1 }\n"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

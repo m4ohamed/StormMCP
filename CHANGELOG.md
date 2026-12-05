@@ -2,6 +2,16 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [0.9.9] - 2026-12-04
+
+### Fixed
+- **Unity ShaderLab (`.shader`) false-positive syntax warnings**: Pure ShaderLab `.shader` files without embedded `HLSLPROGRAM`/`CGPROGRAM` blocks no longer fall through to raw `tree-sitter-hlsl` parsing, and block markers with trailing comments (e.g. `CGPROGRAM // pass`) are now matched cleanly.
+- **Unexpanded `${workspaceFolder}` startup placeholder**: `storm-mcp` now ignores unexpanded `${...}` CLI placeholders or nonexistent startup paths and falls back cleanly to the current working directory.
+
+### Improved
+- **WAL observability in `storm_set_workspace`**: Returns `walHealth` (`healthy` / `recovery_required` / `storage_failure` / `corrupted`), `walLocked`, and `walError` when switching workspaces, backed by a regression test verifying all 6 write tools fail closed when the WAL is locked.
+- **Unity `.csproj` diagnostic hint**: `storm_run_check` (`dotnet_build`) and `verify: "check"` now detect Unity projects (`Assets/` + `ProjectSettings/`) missing generated `.csproj`/`.sln` files and return an actionable hint explaining how to regenerate project files in Unity Editor.
+
 ## [0.9.8] - 2026-12-02
 - **Workspace File Discovery (`storm_list_files` — 22nd MCP Tool):** Added `.gitignore`-aware, workspace-confined file listing with `dir`, `extensions`, `maxDepth`, `maxEntries`, and `includeHidden` filters sorted deterministically—enabling agents to discover non-AST files such as `supabase/migrations/*.sql`, `.plist`, `.xml`, `.json`, and `.yaml` without leaving StormMCP.
 - **Read-Only Git Status (`storm_git_status` — 23rd MCP Tool):** Added a safe, read-only `git status --porcelain` tool returning categorized `staged`, `modified`, `untracked`, `deleted`, and `renamed` paths with optional `pathPrefix` scoping so agents can verify edit boundaries cleanly.
