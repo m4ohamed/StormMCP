@@ -1,0 +1,642 @@
+use crate::auth::{authorize_user_repo, RepoAccessLevel, UserSession};
+use crate::config::CloudConfig;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+
+pub struct UserWorkspace {
+    pub owner: String,
+    pub repo: String,
+    pub branch: String,
+    pub dir: PathBuf,
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub stdout: BufReader<ChildStdout>,
+    pub next_req_id: u64,
+    pub last_used: Instant,
+}
+
+#[derive(Clone)]
+pub struct SessionManager {
+    config: Arc<CloudConfig>,
+    http: reqwest::Client,
+    sessions: Arc<Mutex<HashMap<u64, UserWorkspace>>>,
+    cached_core_tools: Arc<Mutex<Option<Vec<Value>>>>,
+}
+
+impl SessionManager {
+    pub fn new(config: Arc<CloudConfig>, http: reqwest::Client) -> Self {
+        Self {
+            config,
+            http,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            cached_core_tools: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn spawn_ttl_sweeper(&self) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let ttl = Duration::from_secs(mgr.config.session_ttl_secs);
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let mut guard = mgr.sessions.lock().await;
+                let expired_users: Vec<u64> = guard
+                    .iter()
+                    .filter(|(_, ws)| ws.last_used.elapsed() > ttl)
+                    .map(|(uid, _)| *uid)
+                    .collect();
+                for uid in expired_users {
+                    if let Some(mut ws) = guard.remove(&uid) {
+                        let _ = ws.child.kill().await;
+                        let _ = std::fs::remove_dir_all(&ws.dir);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn cloud_tool_definitions() -> Vec<Value> {
+        vec![
+            json!({
+                "name": "storm_repo_open",
+                "description": "Clone or sync one of YOUR authorized GitHub repositories into an isolated workspace and bind StormMCP to it.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "owner": { "type": "string", "description": "GitHub repository owner (user or org)" },
+                        "repo": { "type": "string", "description": "GitHub repository name" },
+                        "branch": { "type": "string", "description": "Optional branch name (defaults to repository default branch)" }
+                    },
+                    "required": ["owner", "repo"]
+                }
+            }),
+            json!({
+                "name": "storm_repo_push",
+                "description": "Stage, commit, and git push your current StormMCP workspace edits directly to GitHub (no file-size limit).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "message": { "type": "string", "description": "Git commit message" },
+                        "branch": { "type": "string", "description": "Target branch to push (defaults to opened branch)" }
+                    },
+                    "required": ["message"]
+                }
+            }),
+            json!({
+                "name": "storm_repo_create_pr",
+                "description": "Open a Pull Request on your currently opened GitHub repository.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Pull request title" },
+                        "body": { "type": "string", "description": "Pull request description" },
+                        "head": { "type": "string", "description": "Source branch containing your pushed commits" },
+                        "base": { "type": "string", "description": "Target base branch (defaults to repository default branch)" }
+                    },
+                    "required": ["title", "head"]
+                }
+            }),
+        ]
+    }
+
+    pub async fn list_all_tools(&self) -> Result<Vec<Value>, String> {
+        let mut all = Self::cloud_tool_definitions();
+        let mut cache = self.cached_core_tools.lock().await;
+        if cache.is_none() {
+            let core = self.probe_core_tools().await?;
+            *cache = Some(core);
+        }
+        if let Some(ref core) = *cache {
+            all.extend(core.iter().cloned());
+        }
+        Ok(all)
+    }
+
+    async fn probe_core_tools(&self) -> Result<Vec<Value>, String> {
+        let probe_dir = self.config.workspace_base_dir.join("_probe");
+        let _ = std::fs::create_dir_all(&probe_dir);
+        let (mut child, mut stdin, mut stdout) =
+            spawn_storm_mcp(&self.config.storm_mcp_bin, &probe_dir).await?;
+        let _ = rpc_call(
+            &mut stdin,
+            &mut stdout,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "storm-cloud", "version": env!("CARGO_PKG_VERSION") }
+            }),
+        )
+        .await?;
+        let resp = rpc_call(&mut stdin, &mut stdout, 2, "tools/list", json!({})).await?;
+        let _ = child.kill().await;
+        let tools = resp
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(tools)
+    }
+
+    pub async fn call_tool(
+        &self,
+        session: &UserSession,
+        tool_name: &str,
+        args: &Value,
+    ) -> Value {
+        match tool_name {
+            "storm_repo_open" => match self.handle_repo_open(session, args).await {
+                Ok(v) => ok_tool_json(&v),
+                Err(e) => err_tool_text(e),
+            },
+            "storm_repo_push" => match self.handle_repo_push(session, args).await {
+                Ok(v) => ok_tool_json(&v),
+                Err(e) => err_tool_text(e),
+            },
+            "storm_repo_create_pr" => match self.handle_repo_create_pr(session, args).await {
+                Ok(v) => ok_tool_json(&v),
+                Err(e) => err_tool_text(e),
+            },
+            "storm_set_workspace" => err_tool_text(
+                "storm_set_workspace is disabled in StormMCP Cloud; use storm_repo_open(owner, repo, branch?) instead.",
+            ),
+            other => match self.forward_to_storm_mcp(session, other, args).await {
+                Ok(v) => v,
+                Err(e) => err_tool_text(e),
+            },
+        }
+    }
+
+    async fn handle_repo_open(&self, session: &UserSession, args: &Value) -> Result<Value, String> {
+        let owner = args
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing required argument: owner")?;
+        let repo = args
+            .get("repo")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing required argument: repo")?;
+        validate_github_ident(owner, "owner")?;
+        validate_github_ident(repo, "repo")?;
+
+        let scoped = authorize_user_repo(
+            &self.http,
+            &self.config,
+            session,
+            owner,
+            repo,
+            RepoAccessLevel::Pull,
+        )
+        .await?;
+
+        let branch = args
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| scoped.default_branch.clone());
+        validate_git_ref(&branch)?;
+
+        let ws_dir = isolated_workspace_dir(&self.config.workspace_base_dir, session.github_user_id, owner, repo);
+
+        // Close any previous workspace for this user and enforce MAX_ACTIVE_SESSIONS.
+        {
+            let mut guard = self.sessions.lock().await;
+            if let Some(mut old) = guard.remove(&session.github_user_id) {
+                let _ = old.child.kill().await;
+            }
+            if guard.len() >= self.config.max_active_sessions {
+                if let Some((&oldest_uid, _)) = guard.iter().min_by_key(|(_, w)| w.last_used) {
+                    if let Some(mut evicted) = guard.remove(&oldest_uid) {
+                        let _ = evicted.child.kill().await;
+                        let _ = std::fs::remove_dir_all(&evicted.dir);
+                    }
+                }
+            }
+        }
+
+        if ws_dir.exists() {
+            let _ = std::fs::remove_dir_all(&ws_dir);
+        }
+        std::fs::create_dir_all(&ws_dir)
+            .map_err(|e| format!("Failed to create isolated workspace dir: {}", e))?;
+
+        let clone_url = format!(
+            "https://x-access-token:{}@github.com/{}/{}.git",
+            scoped.token, owner, repo
+        );
+        run_git(
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                &branch,
+                &clone_url,
+                ".",
+            ],
+            &ws_dir,
+        )
+        .await?;
+
+        // Scrub token from .git/config immediately so it never persists on disk.
+        let clean_url = format!("https://github.com/{}/{}.git", owner, repo);
+        let _ = run_git(&["remote", "set-url", "origin", &clean_url], &ws_dir).await;
+        let _ = run_git(&["config", "user.name", &session.github_login], &ws_dir).await;
+        let noreply = format!(
+            "{}+{}@users.noreply.github.com",
+            session.github_user_id, session.github_login
+        );
+        let _ = run_git(&["config", "user.email", &noreply], &ws_dir).await;
+
+        let (child, mut stdin, mut stdout) =
+            spawn_storm_mcp(&self.config.storm_mcp_bin, &ws_dir).await?;
+        let _ = rpc_call(
+            &mut stdin,
+            &mut stdout,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "storm-cloud", "version": env!("CARGO_PKG_VERSION") }
+            }),
+        )
+        .await?;
+
+        let ws = UserWorkspace {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            branch: branch.clone(),
+            dir: ws_dir,
+            child,
+            stdin,
+            stdout,
+            next_req_id: 2,
+            last_used: Instant::now(),
+        };
+        self.sessions.lock().await.insert(session.github_user_id, ws);
+
+        Ok(json!({
+            "opened": true,
+            "owner": owner,
+            "repo": repo,
+            "branch": branch,
+            "installationId": scoped.installation_id,
+            "authenticatedAs": session.github_login
+        }))
+    }
+
+    async fn handle_repo_push(&self, session: &UserSession, args: &Value) -> Result<Value, String> {
+        let message = args
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing required argument: message")?;
+
+        let (owner, repo, default_branch, ws_dir) = {
+            let mut guard = self.sessions.lock().await;
+            let ws = guard
+                .get_mut(&session.github_user_id)
+                .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
+            ws.last_used = Instant::now();
+            (
+                ws.owner.clone(),
+                ws.repo.clone(),
+                ws.branch.clone(),
+                ws.dir.clone(),
+            )
+        };
+
+        let target_branch = args
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_branch)
+            .to_string();
+        validate_git_ref(&target_branch)?;
+
+        let scoped = authorize_user_repo(
+            &self.http,
+            &self.config,
+            session,
+            &owner,
+            &repo,
+            RepoAccessLevel::Push,
+        )
+        .await?;
+
+        let status = run_git(&["status", "--porcelain"], &ws_dir).await?;
+        if status.trim().is_empty() {
+            return Ok(json!({
+                "pushed": false,
+                "message": "Working tree clean; nothing to commit."
+            }));
+        }
+
+        if target_branch != default_branch {
+            run_git(&["checkout", "-B", &target_branch], &ws_dir).await?;
+        }
+        run_git(&["add", "-A"], &ws_dir).await?;
+        run_git(&["commit", "-m", message], &ws_dir).await?;
+
+        let push_url = format!(
+            "https://x-access-token:{}@github.com/{}/{}.git",
+            scoped.token, owner, repo
+        );
+        let refspec = format!("HEAD:refs/heads/{}", target_branch);
+        run_git(&["push", &push_url, &refspec], &ws_dir).await?;
+
+        let sha = run_git(&["rev-parse", "HEAD"], &ws_dir)
+            .await
+            .unwrap_or_default();
+
+        Ok(json!({
+            "pushed": true,
+            "owner": owner,
+            "repo": repo,
+            "branch": target_branch,
+            "commitSha": sha.trim(),
+            "commitUrl": format!("https://github.com/{}/{}/commit/{}", owner, repo, sha.trim())
+        }))
+    }
+
+    async fn handle_repo_create_pr(
+        &self,
+        session: &UserSession,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing required argument: title")?;
+        let head = args
+            .get("head")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing required argument: head")?;
+        validate_git_ref(head)?;
+
+        let (owner, repo, default_branch) = {
+            let mut guard = self.sessions.lock().await;
+            let ws = guard
+                .get_mut(&session.github_user_id)
+                .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
+            ws.last_used = Instant::now();
+            (ws.owner.clone(), ws.repo.clone(), ws.branch.clone())
+        };
+        let base = args
+            .get("base")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_branch);
+        validate_git_ref(base)?;
+        let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+
+        let scoped = authorize_user_repo(
+            &self.http,
+            &self.config,
+            session,
+            &owner,
+            &repo,
+            RepoAccessLevel::Push,
+        )
+        .await?;
+
+        let pr_resp: Value = self
+            .http
+            .post(format!("https://api.github.com/repos/{}/{}/pulls", owner, repo))
+            .header("Authorization", format!("Bearer {}", scoped.token))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "StormMCP-Cloud")
+            .json(&json!({
+                "title": title,
+                "body": body,
+                "head": head,
+                "base": base
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("GitHub PR creation failed: {}", e))?
+            .error_for_status()
+            .map_err(|e| format!("GitHub PR creation error: {}", e))?
+            .json()
+            .await
+            .map_err(|e| format!("Invalid PR JSON: {}", e))?;
+
+        Ok(json!({
+            "number": pr_resp.get("number"),
+            "htmlUrl": pr_resp.get("html_url"),
+            "state": pr_resp.get("state")
+        }))
+    }
+
+    async fn forward_to_storm_mcp(
+        &self,
+        session: &UserSession,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let mut guard = self.sessions.lock().await;
+        let ws = guard
+            .get_mut(&session.github_user_id)
+            .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
+        ws.last_used = Instant::now();
+        let req_id = ws.next_req_id;
+        ws.next_req_id += 1;
+
+        let resp = rpc_call(
+            &mut ws.stdin,
+            &mut ws.stdout,
+            req_id,
+            "tools/call",
+            json!({
+                "name": tool_name,
+                "arguments": args
+            }),
+        )
+        .await?;
+
+        if let Some(res) = resp.get("result") {
+            Ok(res.clone())
+        } else if let Some(err) = resp.get("error") {
+            Err(format!("storm-mcp error: {}", err))
+        } else {
+            Err("Invalid response from storm-mcp".to_string())
+        }
+    }
+}
+
+async fn spawn_storm_mcp(
+    bin: &Path,
+    cwd: &Path,
+) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), String> {
+    let mut child = Command::new(bin)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn storm-mcp '{}': {}", bin.display(), e))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or("Failed to open stdin for storm-mcp")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Failed to open stdout for storm-mcp")?;
+    Ok((child, stdin, BufReader::new(stdout)))
+}
+
+async fn rpc_call(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params
+    });
+    let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing to storm-mcp: {}", e))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing storm-mcp stdin: {}", e))?;
+
+    let mut resp_line = String::new();
+    let n = stdout
+        .read_line(&mut resp_line)
+        .await
+        .map_err(|e| format!("Failed reading from storm-mcp: {}", e))?;
+    if n == 0 {
+        return Err("storm-mcp process exited unexpectedly".to_string());
+    }
+    serde_json::from_str(&resp_line).map_err(|e| format!("Invalid JSON from storm-mcp: {}", e))
+}
+
+async fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .map_err(|e| format!("Failed to invoke git: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Never leak access tokens in git error messages.
+        let sanitized = scrub_tokens(&stderr);
+        return Err(format!("git command failed: {}", sanitized.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn scrub_tokens(s: &str) -> String {
+    let mut out = s.to_string();
+    while let Some(start) = out.find("x-access-token:") {
+        if let Some(at_rel) = out[start..].find('@') {
+            out.replace_range(start..(start + at_rel), "x-access-token:***");
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub fn validate_github_ident(val: &str, field: &str) -> Result<(), String> {
+    if val.is_empty()
+        || val.len() > 100
+        || val == "."
+        || val == ".."
+        || !val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(format!("Invalid GitHub {} identifier: '{}'", field, val));
+    }
+    Ok(())
+}
+
+pub fn validate_git_ref(branch: &str) -> Result<(), String> {
+    if branch.is_empty()
+        || branch.len() > 200
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || !branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+    {
+        return Err(format!("Invalid Git branch name: '{}'", branch));
+    }
+    Ok(())
+}
+
+pub fn isolated_workspace_dir(base: &Path, user_id: u64, owner: &str, repo: &str) -> PathBuf {
+    base.join(format!("u_{}", user_id))
+        .join(format!("{}__{}", owner, repo))
+}
+
+fn ok_tool_json(v: &Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": serde_json::to_string_pretty(v).unwrap_or_default() }]
+    })
+}
+
+fn err_tool_text(msg: impl Into<String>) -> Value {
+    json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": msg.into() }]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_github_idents_and_isolates_user_paths() {
+        assert!(validate_github_ident("m4ohamed", "owner").is_ok());
+        assert!(validate_github_ident("StormMCP", "repo").is_ok());
+        assert!(validate_github_ident("../etc", "owner").is_err());
+        assert!(validate_git_ref("feat/cloud-v1").is_ok());
+        assert!(validate_git_ref("--upload-pack=sh").is_err());
+
+        let base = Path::new("/tmp/storm-cloud");
+        let u1 = isolated_workspace_dir(base, 101, "alice", "app");
+        let u2 = isolated_workspace_dir(base, 202, "alice", "app");
+        assert_ne!(u1, u2);
+    }
+
+    #[test]
+    fn scrub_tokens_redacts_git_credentials() {
+        let raw = "fatal: unable to access 'https://x-access-token:ghs_SECRET123@github.com/a/b.git/'";
+        let clean = scrub_tokens(raw);
+        assert!(!clean.contains("ghs_SECRET123"));
+        assert!(clean.contains("x-access-token:***@github.com"));
+    }
+}

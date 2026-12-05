@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["crates/storm-cloud"]
 resolver = "2"
 members = [
     "crates/storm-spectral",

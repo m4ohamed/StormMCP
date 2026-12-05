@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: storm-mcp-cloud
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: GITHUB_APP_ID
+        sync: false
+      - key: GITHUB_APP_SLUG
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_APP_PRIVATE_KEY
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: MAX_ACTIVE_SESSIONS
+        value: "4"
+      - key: SESSION_TTL_SECS
+        value: "900"
