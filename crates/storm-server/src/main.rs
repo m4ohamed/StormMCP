@@ -1909,7 +1909,7 @@ fn handle_tool_call(
                     prune_batch_repair_plans(&mut plans);
                     let Some(plan) = plans.get(id) else { return err_text("Unknown or expired planId; create a new preview"); };
                     if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
-                    plan.edits.clone()
+                    Value::Array(plan.edits.clone())
                 } else {
                     args.get("edits").cloned().unwrap_or(Value::Null)
                 }
