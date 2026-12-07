@@ -80,6 +80,9 @@ jobs:
         with:
           workspaces: "crates/storm-cloud -> target"
 
+      - name: Check storm-cloud formatting
+        run: cargo fmt --manifest-path crates/storm-cloud/Cargo.toml -- --check
+
       - name: Run storm-cloud tests
         run: cargo test --manifest-path crates/storm-cloud/Cargo.toml --verbose
 
@@ -91,7 +94,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: test-and-build
+    needs: [test-and-build, storm-cloud]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
