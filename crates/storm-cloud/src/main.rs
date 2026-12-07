@@ -287,35 +287,27 @@ async fn oauth_token(
     State(state): State<AppState>,
     Form(form): Form<TokenForm>,
 ) -> Response {
-    let mut codes = state.pending_codes.lock().await;
-    let Some(pending) = codes.get(&form.code).cloned() else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
-    };
-    if pending.exp <= now_unix_secs() {
-        codes.remove(&form.code);
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": "Authorization code expired" }))).into_response();
-    }
-    if let Some(expected_challenge) = pending.code_challenge.as_deref() {
-        let Some(verifier) = form.code_verifier.as_deref().filter(|value| valid_pkce_verifier(value)) else {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": "A valid PKCE code_verifier is required" }))).into_response();
-        };
-        if pkce_s256(verifier) != expected_challenge {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": "PKCE verification failed" }))).into_response();
+    let session = {
+        let mut codes = state.pending_codes.lock().await;
+        match consume_pending_code(&mut codes, &form.code, form.code_verifier.as_deref(), now_unix_secs()) {
+            Ok(session) => session,
+            Err(error) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({
+                    "error": "invalid_grant",
+                    "error_description": error
+                }))).into_response();
+            }
         }
-    }
-    let Some(pending) = codes.remove(&form.code) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
     };
-    drop(codes);
 
-    let access_token = match sign_payload(&pending.session, &state.config.session_secret) {
+    let access_token = match sign_payload(&session, &state.config.session_secret) {
         Ok(token) => token,
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
     let mut response = Json(json!({
         "access_token": access_token,
         "token_type": "Bearer",
-        "expires_in": pending.session.exp.saturating_sub(now_unix_secs())
+        "expires_in": session.exp.saturating_sub(now_unix_secs())
     })).into_response();
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
@@ -393,6 +385,32 @@ async fn mcp_endpoint(
     Json(body).into_response()
 }
 
+fn consume_pending_code(
+    codes: &mut HashMap<String, PendingCode>,
+    code: &str,
+    verifier: Option<&str>,
+    now: u64,
+) -> Result<UserSession, String> {
+    let Some(pending) = codes.get(code) else {
+        return Err("Authorization code is invalid or already used".to_string());
+    };
+    if pending.exp <= now {
+        codes.remove(code);
+        return Err("Authorization code expired".to_string());
+    }
+    if let Some(expected_challenge) = pending.code_challenge.as_deref() {
+        let Some(verifier) = verifier.filter(|value| valid_pkce_verifier(value)) else {
+            return Err("A valid PKCE code_verifier is required".to_string());
+        };
+        if pkce_s256(verifier) != expected_challenge {
+            return Err("PKCE verification failed".to_string());
+        }
+    }
+    codes.remove(code)
+        .map(|pending| pending.session)
+        .ok_or_else(|| "Authorization code is invalid or already used".to_string())
+}
+
 fn random_urlsafe_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).map_err(|error| format!("Secure random generation failed: {}", error))?;
@@ -448,6 +466,46 @@ mod security_tests {
         assert!(valid_pkce_verifier(verifier));
         assert!(!valid_pkce_verifier("short"));
         assert!(valid_pkce_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+    }
+
+    #[test]
+    fn authorization_codes_are_expiring_single_use_and_pkce_bound() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let session = UserSession {
+            github_user_id: 42,
+            github_login: "tester".to_string(),
+            exp: 10_000,
+        };
+        let mut codes = HashMap::new();
+        codes.insert("one-time".to_string(), PendingCode {
+            session: session.clone(),
+            exp: 500,
+            code_challenge: Some(pkce_s256(verifier)),
+        });
+
+        assert!(consume_pending_code(&mut codes, "one-time", None, 100).is_err());
+        assert!(codes.contains_key("one-time"), "failed PKCE must not consume the code");
+        assert!(consume_pending_code(&mut codes, "one-time", Some("wrong-verifier-value-which-is-long-enough"), 100).is_err());
+        assert!(codes.contains_key("one-time"));
+        assert_eq!(consume_pending_code(&mut codes, "one-time", Some(verifier), 100).unwrap(), session);
+        assert!(consume_pending_code(&mut codes, "one-time", Some(verifier), 100).is_err());
+
+        codes.insert("expired".to_string(), PendingCode {
+            session,
+            exp: 99,
+            code_challenge: None,
+        });
+        assert!(consume_pending_code(&mut codes, "expired", None, 100).is_err());
+        assert!(!codes.contains_key("expired"));
+    }
+
+    #[test]
+    fn random_oauth_values_are_url_safe_and_distinct() {
+        let first = random_urlsafe_token().unwrap();
+        let second = random_urlsafe_token().unwrap();
+        assert_eq!(first.len(), 43);
+        assert_ne!(first, second);
+        assert!(first.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'));
     }
 
     #[test]
