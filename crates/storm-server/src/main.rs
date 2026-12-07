@@ -1986,6 +1986,14 @@ fn handle_tool_call(
                 }
             }
 
+            if let Some(id) = plan_id.as_deref() {
+                if let Ok(mut plans) = batch_plan_store().lock() {
+                    if let Some(plan) = plans.get(id) {
+                        if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                    }
+                }
+            }
+
             let prepared_tx_id = match prepare_wal_tx("storm_edit_batch", dry_run, &snapshots, journal) {
                 Ok(id) => id,
                 Err(err_val) => return err_val,
