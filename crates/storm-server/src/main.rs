@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use storm_ast::parse_source;
 use storm_editor::{
     JournalHealth,
@@ -29,6 +31,48 @@ use storm_spectral::{detect_jl_semantic_clones, estimate_tokens};
 use workspace::{is_test_path, WorkspaceIndex};
 
 const MAX_OUTPUT_BYTES: usize = 60_000;
+const BATCH_REPAIR_TTL: Duration = Duration::from_secs(10 * 60);
+static BATCH_REPAIR_PLANS: OnceLock<Mutex<BTreeMap<String, BatchRepairPlan>>> = OnceLock::new();
+static NEXT_BATCH_PLAN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct BatchRepairPlan {
+    edits: Vec<Value>,
+    file_hashes: BTreeMap<PathBuf, u64>,
+    created_at: Instant,
+}
+
+fn batch_plan_store() -> &'static Mutex<BTreeMap<String, BatchRepairPlan>> {
+    BATCH_REPAIR_PLANS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn batch_plan_files_unchanged(plan: &BatchRepairPlan) -> Result<(), String> {
+    for (path, expected) in &plan.file_hashes {
+        let bytes = fs::read(path).map_err(|e| format!("Cannot re-read '{}' before batch repair/commit: {}", path.display(), e))?;
+        if content_fingerprint(&bytes) != *expected {
+            return Err(format!("STALE BATCH PLAN: '{}' changed after preview. Create a new preview; the saved plan was not applied.", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn prune_batch_repair_plans(plans: &mut BTreeMap<String, BatchRepairPlan>) {
+    plans.retain(|_, plan| plan.created_at.elapsed() <= BATCH_REPAIR_TTL);
+    while plans.len() > 32 {
+        let oldest = plans.iter().min_by_key(|(_, plan)| plan.created_at).map(|(id, _)| id.clone());
+        if let Some(id) = oldest { plans.remove(&id); } else { break; }
+    }
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifyMode {
@@ -1797,20 +1841,65 @@ fn handle_tool_call(
             ok_json(&report)
         }
         "storm_edit_batch" => {
-            let Some(arr) = args.get("edits").and_then(|v| v.as_array()) else {
-                return err_text("Missing required argument: edits (array)");
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("commit");
+            let plan_id = args.get("planId").and_then(|v| v.as_str()).map(str::to_owned);
+
+            if action == "repair" {
+                let Some(id) = plan_id.as_deref() else { return err_text("repair requires planId"); };
+                let Some(op_index) = args.get("operationId").and_then(|v| v.as_u64()).map(|v| v as usize) else {
+                    return err_text("repair requires numeric operationId (zero-based)");
+                };
+                let Some(new_text) = args.get("newText").and_then(|v| v.as_str()) else {
+                    return err_text("repair requires newText");
+                };
+                let mut plans = match batch_plan_store().lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
+                };
+                prune_batch_repair_plans(&mut plans);
+                let Some(plan) = plans.get_mut(id) else { return err_text("Unknown or expired planId; create a new preview"); };
+                if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                let Some(edit) = plan.edits.get_mut(op_index) else { return err_text("operationId is outside this plan"); };
+                edit["newText"] = Value::String(new_text.to_string());
+                return ok_json(&json!({
+                    "planId": id,
+                    "operationId": op_index,
+                    "message": "Only the requested operation was replaced in the saved plan. No workspace files were modified. Commit will revalidate the complete batch.",
+                    "remainingOperations": plan.edits.len()
+                }));
+            }
+
+            let edits_value = if action == "commit" {
+                if let Some(id) = plan_id.as_deref() {
+                    let mut plans = match batch_plan_store().lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
+                    };
+                    prune_batch_repair_plans(&mut plans);
+                    let Some(plan) = plans.get(id) else { return err_text("Unknown or expired planId; create a new preview"); };
+                    if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                    plan.edits.clone()
+                } else {
+                    args.get("edits").cloned().unwrap_or(Value::Null)
+                }
+            } else {
+                args.get("edits").cloned().unwrap_or(Value::Null)
             };
+
+            let Some(arr) = edits_value.as_array() else {
+                return err_text("Missing required argument: edits (array), or planId for commit");
+            };
+            if arr.is_empty() { return err_text("Batch edits cannot be empty"); }
+
             let mode = match parse_verify_mode(args) {
                 Ok(m) => m,
                 Err(e) => return err_text(e),
             };
-            let dry_run = args
-                .get("dryRun")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
+            let dry_run = args.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut items = Vec::with_capacity(arr.len());
             let mut snapshots = Vec::with_capacity(arr.len());
+            let mut plan_hashes = BTreeMap::new();
+
             for (i, entry) in arr.iter().enumerate() {
                 let Some(rel) = entry.get("filePath").and_then(|v| v.as_str()) else {
                     return err_text(format!("Edit #{} missing filePath", i));
@@ -1825,39 +1914,58 @@ fn handle_tool_call(
                     Ok(p) => p,
                     Err(e) => return err_text(format!("Edit #{} rejected: {}", i, e)),
                 };
+                let bytes = match fs::read(&abs) {
+                    Ok(b) => b,
+                    Err(e) => return err_text(format!("Edit #{} cannot read '{}': {}", i, rel, e)),
+                };
+                plan_hashes.insert(abs.clone(), content_fingerprint(&bytes));
                 let snap = match JournalFileSnapshot::present_from_disk(abs.clone()) {
                     Ok(s) => s,
-                    Err(e) => {
-                        return err_text(format!(
-                            "WAL SNAPSHOT FAILED (zero workspace files modified): Edit #{} failed to snapshot '{}': {}",
-                            i, rel, e
-                        ));
-                    }
+                    Err(e) => return err_text(format!("WAL SNAPSHOT FAILED (zero workspace files modified): Edit #{} '{}': {}", i, rel, e)),
                 };
                 snapshots.push(snap);
-                items.push(BatchEditItem {
-                    path: abs,
-                    old_text: old_text.to_string(),
-                    new_text: new_text.to_string(),
-                });
+                items.push(BatchEditItem { path: abs, old_text: old_text.to_string(), new_text: new_text.to_string() });
             }
 
-            let prepared_tx_id =
-                match prepare_wal_tx("storm_edit_batch", dry_run, &snapshots, journal) {
-                    Ok(id) => id,
-                    Err(err_val) => return err_val,
+            if action == "preview" {
+                let preview = apply_transactional_batch(&items, mode != VerifyMode::None, true);
+                let id = format!("batch-plan-{:016x}", NEXT_BATCH_PLAN_ID.fetch_add(1, Ordering::Relaxed));
+                let plan = BatchRepairPlan { edits: arr.clone(), file_hashes: plan_hashes, created_at: Instant::now() };
+                let mut plans = match batch_plan_store().lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
                 };
+                prune_batch_repair_plans(&mut plans);
+                plans.insert(id.clone(), plan);
+                return ok_json(&json!({
+                    "planId": id,
+                    "expiresInSecs": BATCH_REPAIR_TTL.as_secs(),
+                    "preview": preview,
+                    "repairInstructions": "If validation fails, call storm_edit_batch with action='repair', this planId, zero-based operationId, and replacement newText. Then commit using action='commit' and planId."
+                }));
+            }
+
+            if action != "commit" { return err_text("action must be one of: preview, repair, commit"); }
+            if let Some(id) = plan_id.as_deref() {
+                if let Ok(mut plans) = batch_plan_store().lock() {
+                    if let Some(plan) = plans.get(id) {
+                        if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                    }
+                }
+            }
+
+            let prepared_tx_id = match prepare_wal_tx("storm_edit_batch", dry_run, &snapshots, journal) {
+                Ok(id) => id,
+                Err(err_val) => return err_val,
+            };
             let res = apply_transactional_batch(&items, mode != VerifyMode::None, dry_run);
-            finalize_edit_tx(
-                "storm_edit_batch",
-                res,
-                mode,
-                args,
-                snapshots,
-                prepared_tx_id,
-                index,
-                journal,
-            )
+            let output = finalize_edit_tx("storm_edit_batch", res, mode, args, snapshots, prepared_tx_id, index, journal);
+            if let Some(id) = plan_id {
+                if !output.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+                    if let Ok(mut plans) = batch_plan_store().lock() { plans.remove(&id); }
+                }
+            }
+            output
         }
         "storm_undo" => {
             let tx_id = args.get("txId").and_then(|v| v.as_str());
