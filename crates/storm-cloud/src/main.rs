@@ -88,7 +88,7 @@ async fn main() {
     };
 
     let allowed_origins = config.allowed_origins.iter()
-        .map(|origin| HeaderValue::from_str(origin).expect("validated CORS origin"))
+        .map(|origin| HeaderValue::try_from(origin.as_str()).expect("validated CORS origin"))
         .collect::<Vec<_>>();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed_origins))
@@ -198,7 +198,7 @@ async fn oauth_authorize(
     let mut response = Redirect::temporary(&gh_url).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_str(&format!(
+        HeaderValue::try_from(format!(
             "storm_oauth_state={}; HttpOnly; Secure; SameSite=Lax; Path=/oauth/callback; Max-Age=600",
             state_key
         )).expect("random OAuth state is a valid cookie value"),
