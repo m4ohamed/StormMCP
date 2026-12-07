@@ -302,7 +302,9 @@ pub fn tool_definitions() -> Value {
                         "action": { "type": "string", "enum": ["preview", "repair", "commit"], "description": "preview stores an in-memory repair plan; repair replaces one operation; commit revalidates and applies the entire batch (default: commit)" },
                         "planId": { "type": "string", "description": "Plan identifier returned by preview; required for repair and plan-based commit" },
                         "operationId": { "type": "integer", "minimum": 0, "description": "Zero-based operation index to repair" },
-                        "newText": { "type": "string", "description": "Replacement text for the selected operation; used only with action=repair" },
+                        "newText": { "type": "string", "description": "Replacement text for the selected operation; required with action=repair" },
+                        "oldText": { "type": "string", "description": "Optional corrected oldText anchor for the selected operation; used with action=repair" },
+                        "filePath": { "type": "string", "description": "Optional corrected workspace-relative target path for the selected operation; used with action=repair" },
                         "edits": {
                             "type": "array",
                             "description": "Ordered list of atomic file edits to commit together",
