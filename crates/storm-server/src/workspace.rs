@@ -31,8 +31,7 @@ pub(crate) const IGNORED_DIRS: &[&str] = &[
     "Recordings",
 ];
 
-/// Returns true if a workspace-relative path looks like a test file across
-/// Rust, Dart/Flutter, JS/TS, Python, C/C++, C#/Unity, Go, Java, and Kotlin conventions.
+/// Returns true when any path component names version-control metadata.
 fn touches_vcs_metadata(path: &Path) -> bool {
     const PROTECTED: &[&str] = &[".git", ".hg", ".svn", ".jj"];
     path.components().any(|component| match component {
@@ -44,6 +43,8 @@ fn touches_vcs_metadata(path: &Path) -> bool {
     })
 }
 
+/// Returns true if a workspace-relative path looks like a test file across
+/// Rust, Dart/Flutter, JS/TS, Python, C/C++, C#/Unity, Go, Java, and Kotlin conventions.
 pub fn is_test_path(rel: &str) -> bool {
     let normalized = rel.replace('\\', "/");
     let parts: Vec<&str> = normalized.split('/').collect();
