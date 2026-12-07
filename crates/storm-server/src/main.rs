@@ -1971,6 +1971,7 @@ fn handle_tool_call(
                 };
                 prune_batch_repair_plans(&mut plans);
                 plans.insert(id.clone(), plan);
+                prune_batch_repair_plans(&mut plans);
                 return ok_json(&json!({
                     "planId": id,
                     "expiresInSecs": BATCH_REPAIR_TTL.as_secs(),
