@@ -126,7 +126,11 @@ fn parse_allowed_origins(raw: &str) -> Result<Vec<String>, String> {
     for value in &values {
         let parsed = url::Url::parse(value)
             .map_err(|e| format!("Invalid ALLOWED_ORIGINS entry '{}': {}", value, e))?;
-        if !matches!(parsed.scheme(), "https" | "http")
+        let host = parsed.host_str().unwrap_or_default();
+        let secure_scheme = parsed.scheme() == "https";
+        let loopback_http = parsed.scheme() == "http"
+            && matches!(host, "localhost" | "127.0.0.1" | "::1");
+        if !(secure_scheme || loopback_http)
             || parsed.host_str().is_none()
             || !parsed.username().is_empty()
             || parsed.password().is_some()
