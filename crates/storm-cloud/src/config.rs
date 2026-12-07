@@ -97,6 +97,10 @@ fn split_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
+pub fn is_redirect_uri_allowed(candidate: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|registered| registered == candidate)
+}
+
 fn parse_redirect_uris(raw: &str) -> Result<Vec<String>, String> {
     let values = split_csv(raw);
     for value in &values {
@@ -171,7 +175,10 @@ mod tests {
             parse_redirect_uris("https://client.example/callback, https://other.example/cb").unwrap(),
             vec!["https://client.example/callback", "https://other.example/cb"]
         );
-        assert!(parse_redirect_uris("https://client.example.evil/cb").is_ok());
+        let registered = parse_redirect_uris("https://client.example/callback").unwrap();
+        assert!(is_redirect_uri_allowed("https://client.example/callback", &registered));
+        assert!(!is_redirect_uri_allowed("https://client.example.evil/cb", &registered));
+        assert!(!is_redirect_uri_allowed("https://client.example/callback/extra", &registered));
         assert!(parse_redirect_uris("http://client.example/callback").is_err());
         assert!(parse_redirect_uris("https://user@client.example/callback").is_err());
         assert!(parse_redirect_uris("https://client.example/callback#fragment").is_err());
