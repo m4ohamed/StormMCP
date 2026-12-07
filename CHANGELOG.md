@@ -7,7 +7,7 @@ All notable changes to **StormMCP** are documented in this file.
 ### Security
 - **VCS metadata confinement:** All workspace file tools now reject `.git`, `.hg`, `.svn`, and `.jj` paths, including symlink aliases into those directories, while retaining access to ordinary files such as `.gitignore`.
 - **Cloud Git credential isolation:** GitHub Installation Tokens are passed to Git through process-scoped HTTP extra-header configuration; clone and push URLs remain credential-free, preventing token persistence in `.git/config` and command arguments.
-- **OAuth hardening:** Added exact HTTPS redirect URI allowlisting, browser-bound one-time OAuth state, 60-second single-use authorization codes, PKCE S256 verification, no-store token responses, and configurable restrictive CORS origins. `SESSION_SECRET` now requires at least 32 bytes.
+- **OAuth hardening:** Added exact HTTPS redirect URI allowlisting, browser-bound one-time OAuth state, 60-second single-use authorization codes, PKCE S256 verification, one-hour access tokens with rotating 30-day refresh tokens, no-store token responses, and configurable restrictive CORS origins. `SESSION_SECRET` now requires at least 32 bytes.
 - **Cloud CI coverage:** Added independent `storm-cloud` test, Clippy, and release-build checks; publishing the release is gated on both local and cloud jobs.
 
 ### Added
