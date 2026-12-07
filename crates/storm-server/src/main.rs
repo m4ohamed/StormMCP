@@ -1852,6 +1852,8 @@ fn handle_tool_call(
                 let Some(new_text) = args.get("newText").and_then(|v| v.as_str()) else {
                     return err_text("repair requires newText");
                 };
+                let replacement_old_text = args.get("oldText").and_then(|v| v.as_str());
+                let replacement_file_path = args.get("filePath").and_then(|v| v.as_str());
                 let mut plans = match batch_plan_store().lock() {
                     Ok(guard) => guard,
                     Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
@@ -1860,6 +1862,13 @@ fn handle_tool_call(
                 let Some(plan) = plans.get_mut(id) else { return err_text("Unknown or expired planId; create a new preview"); };
                 if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
                 let Some(edit) = plan.edits.get_mut(op_index) else { return err_text("operationId is outside this plan"); };
+                if let Some(old_text) = replacement_old_text { edit["oldText"] = Value::String(old_text.to_string()); }
+                if let Some(file_path) = replacement_file_path {
+                    let resolved = match index.resolve_safe(file_path) { Ok(path) => path, Err(e) => return err_text(format!("Repaired filePath rejected: {}", e)) };
+                    let bytes = match fs::read(&resolved) { Ok(bytes) => bytes, Err(e) => return err_text(format!("Cannot read repaired filePath: {}", e)) };
+                    plan.file_hashes.insert(resolved, content_fingerprint(&bytes));
+                    edit["filePath"] = Value::String(file_path.to_string());
+                }
                 edit["newText"] = Value::String(new_text.to_string());
                 return ok_json(&json!({
                     "planId": id,
@@ -1961,7 +1970,7 @@ fn handle_tool_call(
             let res = apply_transactional_batch(&items, mode != VerifyMode::None, dry_run);
             let output = finalize_edit_tx("storm_edit_batch", res, mode, args, snapshots, prepared_tx_id, index, journal);
             if let Some(id) = plan_id {
-                if !output.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+                if !dry_run && !output.get("isError").and_then(Value::as_bool).unwrap_or(false) {
                     if let Ok(mut plans) = batch_plan_store().lock() { plans.remove(&id); }
                 }
             }
