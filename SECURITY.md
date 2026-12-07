@@ -17,7 +17,7 @@ The separately deployed `crates/storm-cloud` gateway has a distinct network/OAut
 - `ALLOWED_ORIGINS`: comma-separated browser origins (scheme + host + optional port only). An empty value disables cross-origin browser access.
 - `SESSION_SECRET`: at least 32 bytes. OAuth state is random, short-lived, one-time, and browser-cookie-bound; authorization codes are random, expire after 60 seconds, are single-use, and are exchanged for a separate signed access token.
 
-The Cloud OAuth state and pending authorization-code stores are in-memory and intended for the current single-instance deployment model. Restarting the service invalidates in-flight authorizations; clients must restart the authorization flow.
+The Cloud OAuth state, pending-code, and rotating refresh-token stores are in-memory and intended for the current single-instance deployment model. Access tokens expire after one hour; refresh tokens expire after 30 days and are single-use/rotated. Restarting the service invalidates pending authorizations and refresh tokens, so users must authenticate again.
 
 ## Reporting a Vulnerability
 
