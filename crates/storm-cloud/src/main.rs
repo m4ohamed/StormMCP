@@ -303,7 +303,9 @@ async fn oauth_token(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": "PKCE verification failed" }))).into_response();
         }
     }
-    let pending = codes.remove(&form.code).expect("authorization code remains while map lock is held");
+    let Some(pending) = codes.remove(&form.code) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
+    };
     drop(codes);
 
     let access_token = match sign_payload(&pending.session, &state.config.session_secret) {
