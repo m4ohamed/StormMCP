@@ -1861,19 +1861,37 @@ fn handle_tool_call(
                 prune_batch_repair_plans(&mut plans);
                 let Some(plan) = plans.get_mut(id) else { return err_text("Unknown or expired planId; create a new preview"); };
                 if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
-                let Some(edit) = plan.edits.get_mut(op_index) else { return err_text("operationId is outside this plan"); };
-                if let Some(old_text) = replacement_old_text { edit["oldText"] = Value::String(old_text.to_string()); }
+                let Some(previous_path) = plan.edits.get(op_index).and_then(|e| e.get("filePath")).and_then(Value::as_str).map(str::to_owned) else {
+                    return err_text("operationId is outside this plan or has no filePath");
+                };
+                if let Some(old_text) = replacement_old_text {
+                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["oldText"] = Value::String(old_text.to_string()); }
+                }
                 if let Some(file_path) = replacement_file_path {
                     let resolved = match index.resolve_safe(file_path) { Ok(path) => path, Err(e) => return err_text(format!("Repaired filePath rejected: {}", e)) };
                     let bytes = match fs::read(&resolved) { Ok(bytes) => bytes, Err(e) => return err_text(format!("Cannot read repaired filePath: {}", e)) };
+                    if let Ok(previous_abs) = index.resolve_safe(&previous_path) {
+                        if previous_abs != resolved { plan.file_hashes.remove(&previous_abs); }
+                    }
                     plan.file_hashes.insert(resolved, content_fingerprint(&bytes));
-                    edit["filePath"] = Value::String(file_path.to_string());
+                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["filePath"] = Value::String(file_path.to_string()); }
                 }
-                edit["newText"] = Value::String(new_text.to_string());
+                if let Some(edit) = plan.edits.get_mut(op_index) { edit["newText"] = Value::String(new_text.to_string()); }
+
+                let mut repair_items = Vec::with_capacity(plan.edits.len());
+                for (i, entry) in plan.edits.iter().enumerate() {
+                    let Some(rel) = entry.get("filePath").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no filePath", i)); };
+                    let Some(old_text) = entry.get("oldText").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no oldText", i)); };
+                    let Some(new_text) = entry.get("newText").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no newText", i)); };
+                    let path = match index.resolve_safe(rel) { Ok(path) => path, Err(e) => return err_text(format!("Plan operation #{} path rejected: {}", i, e)) };
+                    repair_items.push(BatchEditItem { path, old_text: old_text.to_string(), new_text: new_text.to_string() });
+                }
+                let validation = apply_transactional_batch(&repair_items, true, true);
                 return ok_json(&json!({
                     "planId": id,
                     "operationId": op_index,
-                    "message": "Only the requested operation was replaced in the saved plan. No workspace files were modified. Commit will revalidate the complete batch.",
+                    "message": "Only the selected operation was repaired. The complete saved batch has been revalidated in memory; no workspace files were modified.",
+                    "preview": validation,
                     "remainingOperations": plan.edits.len()
                 }));
             }
