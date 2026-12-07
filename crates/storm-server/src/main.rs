@@ -41,6 +41,7 @@ static NEXT_BATCH_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 struct BatchRepairPlan {
     edits: Vec<Value>,
     file_hashes: BTreeMap<PathBuf, u64>,
+    verify_syntax: bool,
     created_at: Instant,
 }
 
@@ -1851,11 +1852,12 @@ fn handle_tool_call(
                 let Some(op_index) = args.get("operationId").and_then(|v| v.as_u64()).map(|v| v as usize) else {
                     return err_text("repair requires numeric operationId (zero-based)");
                 };
-                let Some(new_text) = args.get("newText").and_then(|v| v.as_str()) else {
-                    return err_text("repair requires newText");
-                };
+                let replacement_new_text = args.get("newText").and_then(|v| v.as_str());
                 let replacement_old_text = args.get("oldText").and_then(|v| v.as_str());
                 let replacement_file_path = args.get("filePath").and_then(|v| v.as_str());
+                if replacement_new_text.is_none() && replacement_old_text.is_none() && replacement_file_path.is_none() {
+                    return err_text("repair requires at least one of newText, oldText, or filePath");
+                }
                 let mut plans = match batch_plan_store().lock() {
                     Ok(guard) => guard,
                     Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
@@ -1872,7 +1874,9 @@ fn handle_tool_call(
                 if let Some(file_path) = replacement_file_path {
                     if let Some(edit) = plan.edits.get_mut(op_index) { edit["filePath"] = Value::String(file_path.to_string()); }
                 }
-                if let Some(edit) = plan.edits.get_mut(op_index) { edit["newText"] = Value::String(new_text.to_string()); }
+                if let Some(new_text) = replacement_new_text {
+                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["newText"] = Value::String(new_text.to_string()); }
+                }
 
                 let mut repair_items = Vec::with_capacity(plan.edits.len());
                 let mut refreshed_hashes = BTreeMap::new();
@@ -1886,7 +1890,7 @@ fn handle_tool_call(
                     repair_items.push(BatchEditItem { path, old_text: old_text.to_string(), new_text: new_text.to_string() });
                 }
                 plan.file_hashes = refreshed_hashes;
-                let validation = apply_transactional_batch(&repair_items, true, true);
+                let validation = apply_transactional_batch(&repair_items, plan.verify_syntax, true);
                 return ok_json(&json!({
                     "planId": id,
                     "operationId": op_index,
@@ -1960,7 +1964,7 @@ fn handle_tool_call(
                 if plan_bytes > MAX_BATCH_PLAN_BYTES { return err_text(format!("Batch plan exceeds the {}-byte storage limit", MAX_BATCH_PLAN_BYTES)); }
                 let preview = apply_transactional_batch(&items, mode != VerifyMode::None, true);
                 let id = format!("batch-plan-{:016x}", NEXT_BATCH_PLAN_ID.fetch_add(1, Ordering::Relaxed));
-                let plan = BatchRepairPlan { edits: arr.clone(), file_hashes: plan_hashes, created_at: Instant::now() };
+                let plan = BatchRepairPlan { edits: arr.clone(), file_hashes: plan_hashes, verify_syntax: mode != VerifyMode::None, created_at: Instant::now() };
                 let mut plans = match batch_plan_store().lock() {
                     Ok(guard) => guard,
                     Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
@@ -2403,6 +2407,7 @@ mod tests {
         let plan = BatchRepairPlan {
             edits: vec![json!({ "filePath": "target.rs", "oldText": "before", "newText": "after" })],
             file_hashes: [(target.clone(), content_fingerprint(b"before"))].into_iter().collect(),
+            verify_syntax: true,
             created_at: Instant::now(),
         };
         assert!(batch_plan_files_unchanged(&plan).is_ok());
