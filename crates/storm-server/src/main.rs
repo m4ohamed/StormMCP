@@ -1873,8 +1873,11 @@ fn handle_tool_call(
 
             if action == "repair" {
                 let Some(id) = plan_id.as_deref() else { return err_text("repair requires planId"); };
-                let Some(op_index) = args.get("operationId").and_then(|v| v.as_u64()).map(|v| v as usize) else {
+                let Some(operation_id) = args.get("operationId").and_then(Value::as_u64) else {
                     return err_text("repair requires numeric operationId (zero-based)");
+                };
+                let Ok(op_index) = usize::try_from(operation_id) else {
+                    return err_text("operationId is too large for this platform");
                 };
                 let replacement_new_text = args.get("newText").and_then(|v| v.as_str());
                 let replacement_old_text = args.get("oldText").and_then(|v| v.as_str());
@@ -1889,9 +1892,18 @@ fn handle_tool_call(
                 prune_batch_repair_plans(&mut plans);
                 let Some(plan) = plans.get_mut(id) else { return err_text("Unknown or expired planId; create a new preview"); };
                 if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
-                let Some(_previous_path) = plan.edits.get(op_index).and_then(|e| e.get("filePath")).and_then(Value::as_str).map(str::to_owned) else {
-                    return err_text("operationId is outside this plan or has no filePath");
-                };
+                if plan.edits.get(op_index).is_none() {
+                    return err_text("operationId is outside this plan");
+                }
+                if let Some(file_path) = replacement_file_path {
+                    let resolved = match index.resolve_safe(file_path) {
+                        Ok(path) => path,
+                        Err(e) => return err_text(format!("Repaired filePath rejected: {}", e)),
+                    };
+                    if let Err(e) = fs::read(&resolved) {
+                        return err_text(format!("Cannot read repaired target: {}", e));
+                    }
+                }
                 if let Some(old_text) = replacement_old_text {
                     if let Some(edit) = plan.edits.get_mut(op_index) { edit["oldText"] = Value::String(old_text.to_string()); }
                 }
