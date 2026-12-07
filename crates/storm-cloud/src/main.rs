@@ -470,6 +470,19 @@ fn unauthorized_response(config: &CloudConfig) -> Response {
         .into_response()
 }
 
+fn urlencoding(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod security_tests {
     use super::*;
@@ -534,17 +547,4 @@ mod security_tests {
         assert_eq!(cookie_value(&headers, "storm_oauth_state").as_deref(), Some("opaque-state"));
         assert_eq!(cookie_value(&headers, "state").as_deref(), None);
     }
-}
-
-fn urlencoding(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
 }
