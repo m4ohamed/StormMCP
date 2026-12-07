@@ -51,7 +51,7 @@ flowchart LR
 
 ## 6. Deploying to Render Free (`render.yaml`)
 
-**OAuth security behavior:** `/oauth/authorize` accepts only exact redirect URIs listed in `OAUTH_ALLOWED_REDIRECT_URIS`. Redirect-based clients must use PKCE S256. OAuth state is bound to a short-lived HttpOnly/Secure/SameSite=Lax cookie and consumed once. The callback returns a random one-time authorization code (60-second lifetime); `/oauth/token` exchanges it for a separate signed bearer token. Pending state/code records are process-local, so in-flight authorization must be restarted after a service restart. CORS is restricted to `ALLOWED_ORIGINS`; an empty list grants no browser origins.
+**OAuth security behavior:** `/oauth/authorize` accepts only exact redirect URIs listed in `OAUTH_ALLOWED_REDIRECT_URIS`. Redirect-based clients must use PKCE S256. OAuth state is bound to a short-lived HttpOnly/Secure/SameSite=Lax cookie and consumed once. The callback returns a random one-time authorization code (60-second lifetime); `/oauth/token` exchanges it for a separate signed access token (one-hour lifetime) and a rotating refresh token (30-day lifetime). Authorization state, codes, and refresh tokens are process-local, so in-flight authorization and refresh sessions must be restarted after a service restart. CORS is restricted to `ALLOWED_ORIGINS`; an empty list grants no browser origins.
 
 
 1. In Render Dashboard, choose **New → Blueprint** and select `m4ohamed/StormMCP` (or deploy via `Dockerfile`).
