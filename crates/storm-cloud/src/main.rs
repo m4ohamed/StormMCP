@@ -367,9 +367,13 @@ async fn oauth_token(
             let Some(old_refresh_token) = form.refresh_token.as_deref() else {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_request", "error_description": "Missing refresh_token" }))).into_response();
             };
+            let new_refresh_token = match random_urlsafe_token() {
+                Ok(value) => value,
+                Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+            };
             let grant = {
                 let mut refreshes = state.refresh_tokens.lock().await;
-                match consume_refresh_token(&mut refreshes, old_refresh_token, now) {
+                let grant = match consume_refresh_token(&mut refreshes, old_refresh_token, now) {
                     Ok(grant) => grant,
                     Err(error) => {
                         return (StatusCode::BAD_REQUEST, Json(json!({
@@ -377,16 +381,11 @@ async fn oauth_token(
                             "error_description": error
                         }))).into_response();
                     }
-                }
-            };
-            let new_refresh_token = match random_urlsafe_token() {
-                Ok(value) => value,
-                Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
-            };
-            {
-                let mut refreshes = state.refresh_tokens.lock().await;
+                };
+                refreshes.retain(|_, existing| existing.exp > now);
                 refreshes.insert(new_refresh_token.clone(), grant.clone());
-            }
+                grant
+            };
             (
                 UserSession {
                     github_user_id: grant.github_user_id,
