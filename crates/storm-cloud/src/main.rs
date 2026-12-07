@@ -14,7 +14,7 @@ use axum::{
     Form, Json, Router,
 };
 use bridge::SessionManager;
-use config::CloudConfig;
+use config::{is_redirect_uri_allowed, CloudConfig};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -157,7 +157,7 @@ async fn oauth_authorize(
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
     if let Some(redirect_uri) = q.redirect_uri.as_deref() {
-        if !state.config.allowed_redirect_uris.iter().any(|allowed| allowed == redirect_uri) {
+        if !is_redirect_uri_allowed(redirect_uri, &state.config.allowed_redirect_uris) {
             return (StatusCode::BAD_REQUEST, "redirect_uri is not registered").into_response();
         }
         if q.code_challenge_method.as_deref() != Some("S256")
