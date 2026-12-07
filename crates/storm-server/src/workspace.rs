@@ -256,6 +256,9 @@ impl WorkspaceIndex {
     }
 
     pub fn resolve_safe(&self, input: &str) -> Result<PathBuf, String> {
+        if touches_vcs_metadata(&self.canonical_root) {
+            return Err("Workspace root is inside protected VCS metadata".to_string());
+        }
         let candidate = Path::new(input);
         if touches_vcs_metadata(candidate) {
             return Err(format!("Refusing to access VCS metadata path '{}'", input));
@@ -690,6 +693,19 @@ mod tests {
         }
         assert!(idx.resolve_safe(".gitignore").is_ok());
         assert!(idx.resolve_safe(".gitattributes").is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_workspace_roots_inside_vcs_metadata() {
+        let tmp = std::env::temp_dir().join(format!("storm_ws_vcs_root_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".git")).unwrap();
+        fs::write(tmp.join(".git/config"), "[core]\\n").unwrap();
+
+        let idx = WorkspaceIndex::new(tmp.join(".git"));
+        assert!(idx.resolve_safe("config").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
