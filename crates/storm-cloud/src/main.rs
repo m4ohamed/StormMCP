@@ -3,12 +3,12 @@ mod bridge;
 mod config;
 
 use auth::{
-    exchange_github_oauth_code, now_unix_secs, sign_payload, verify_payload, verify_user_session,
+    exchange_github_oauth_code, now_unix_secs, sign_payload, verify_user_session,
     OAuthState, UserSession,
 };
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
     Form, Json, Router,
@@ -17,20 +17,36 @@ use bridge::SessionManager;
 use config::CloudConfig;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use sha2::{Digest, Sha256};
+use base64::Engine;
 
 #[derive(Clone)]
 struct AppState {
     config: Arc<CloudConfig>,
     http: reqwest::Client,
     sessions: SessionManager,
+    oauth_states: Arc<Mutex<HashMap<String, OAuthState>>>,
+    pending_codes: Arc<Mutex<HashMap<String, PendingCode>>>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCode {
+    session: UserSession,
+    exp: u64,
+    code_challenge: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct AuthorizeQuery {
     redirect_uri: Option<String>,
     state: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +58,7 @@ struct CallbackQuery {
 #[derive(Deserialize)]
 struct TokenForm {
     code: String,
+    code_verifier: Option<String>,
 }
 
 #[tokio::main]
@@ -66,7 +83,18 @@ async fn main() {
         config: config.clone(),
         http,
         sessions,
+        oauth_states: Arc::new(Mutex::new(HashMap::new())),
+        pending_codes: Arc::new(Mutex::new(HashMap::new())),
     };
+
+    let allowed_origins = config.allowed_origins.iter()
+        .map(|origin| HeaderValue::from_str(origin).expect("validated CORS origin"))
+        .collect::<Vec<_>>();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed_origins))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(Duration::from_secs(600));
 
     let app = Router::new()
         .route("/health", get(health))
@@ -82,7 +110,7 @@ async fn main() {
         .route("/oauth/callback", get(oauth_callback))
         .route("/oauth/token", post(oauth_token))
         .route("/mcp", post(mcp_endpoint))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state);
 
     let addr = format!("0.0.0.0:{}", config.port);
@@ -119,7 +147,8 @@ async fn oauth_authorization_server(State(state): State<AppState>) -> impl IntoR
         "token_endpoint": format!("{}/oauth/token", base),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
-        "token_endpoint_auth_methods_supported": ["none"]
+        "token_endpoint_auth_methods_supported": ["none"],
+        "code_challenge_methods_supported": ["S256"]
     }))
 }
 
@@ -127,94 +156,168 @@ async fn oauth_authorize(
     State(state): State<AppState>,
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
+    if let Some(redirect_uri) = q.redirect_uri.as_deref() {
+        if !state.config.allowed_redirect_uris.iter().any(|allowed| allowed == redirect_uri) {
+            return (StatusCode::BAD_REQUEST, "redirect_uri is not registered").into_response();
+        }
+        if q.code_challenge_method.as_deref() != Some("S256")
+            || !q.code_challenge.as_deref().is_some_and(valid_pkce_challenge)
+        {
+            return (StatusCode::BAD_REQUEST, "PKCE with code_challenge_method=S256 is required").into_response();
+        }
+    } else if q.code_challenge.is_some() || q.code_challenge_method.is_some() {
+        return (StatusCode::BAD_REQUEST, "PKCE parameters require a registered redirect_uri").into_response();
+    }
+
     let oauth_state = OAuthState {
         redirect_uri: q.redirect_uri,
         client_state: q.state,
+        code_challenge: q.code_challenge,
         exp: now_unix_secs() + 600,
     };
-    let signed_state = match sign_payload(&oauth_state, &state.config.session_secret) {
-        Ok(s) => s,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    let state_key = match random_urlsafe_token() {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
+    {
+        let mut states = state.oauth_states.lock().await;
+        states.retain(|_, value| value.exp > now_unix_secs());
+        if states.len() >= 1024 {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Too many pending OAuth authorizations").into_response();
+        }
+        states.insert(state_key.clone(), oauth_state);
+    }
+
     let callback = format!("{}/oauth/callback", state.config.public_base_url);
     let gh_url = format!(
         "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&state={}",
         urlencoding(&state.config.github_client_id),
         urlencoding(&callback),
-        urlencoding(&signed_state)
+        urlencoding(&state_key)
     );
-    Redirect::temporary(&gh_url).into_response()
+    let mut response = Redirect::temporary(&gh_url).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&format!(
+            "storm_oauth_state={}; HttpOnly; Secure; SameSite=Lax; Path=/oauth/callback; Max-Age=600",
+            state_key
+        )).expect("random OAuth state is a valid cookie value"),
+    );
+    response
 }
 
 async fn oauth_callback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
     let Some(code) = q.code else {
         return (StatusCode::BAD_REQUEST, "Missing OAuth code").into_response();
     };
-    let (user_id, login) = match exchange_github_oauth_code(&state.http, &state.config, &code).await
-    {
-        Ok(u) => u,
-        Err(e) => return (StatusCode::UNAUTHORIZED, e).into_response(),
+    let Some(returned_state) = q.state else {
+        return (StatusCode::BAD_REQUEST, "Missing OAuth state").into_response();
+    };
+    if cookie_value(&headers, "storm_oauth_state").as_deref() != Some(returned_state.as_str()) {
+        return (StatusCode::BAD_REQUEST, "OAuth state cookie mismatch").into_response();
+    }
+    let oauth_state = {
+        let mut states = state.oauth_states.lock().await;
+        states.remove(&returned_state)
+    };
+    let Some(oauth_state) = oauth_state.filter(|value| value.exp > now_unix_secs()) else {
+        return (StatusCode::BAD_REQUEST, "OAuth state is invalid, expired, or already used").into_response();
     };
 
-    // Issue a 30-day stateless signed session token (repo permissions are still verified live on every call).
+    let (user_id, login) = match exchange_github_oauth_code(&state.http, &state.config, &code).await {
+        Ok(user) => user,
+        Err(error) => return (StatusCode::UNAUTHORIZED, error).into_response(),
+    };
     let session = UserSession {
         github_user_id: user_id,
         github_login: login.clone(),
         exp: now_unix_secs() + 30 * 24 * 3600,
     };
     let signed_token = match sign_payload(&session, &state.config.session_secret) {
-        Ok(t) => t,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Ok(token) => token,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
 
-    if let Some(raw_state) = q.state {
-        if let Ok(st) = verify_payload::<OAuthState>(&raw_state, &state.config.session_secret) {
-            if st.exp > now_unix_secs() {
-                if let Some(redir) = st.redirect_uri {
-                    let sep = if redir.contains('?') { '&' } else { '?' };
-                    let mut target = format!(
-                        "{}{}code={}",
-                        redir,
-                        sep,
-                        urlencoding(&signed_token)
-                    );
-                    if let Some(cs) = st.client_state {
-                        target.push_str(&format!("&state={}", urlencoding(&cs)));
-                    }
-                    return Redirect::temporary(&target).into_response();
-                }
+    let mut response = if let Some(redirect_uri) = oauth_state.redirect_uri {
+        let authorization_code = match random_urlsafe_token() {
+            Ok(value) => value,
+            Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+        };
+        {
+            let mut codes = state.pending_codes.lock().await;
+            codes.retain(|_, pending| pending.exp > now_unix_secs());
+            if codes.len() >= 1024 {
+                return (StatusCode::SERVICE_UNAVAILABLE, "Too many pending token exchanges").into_response();
             }
+            codes.insert(authorization_code.clone(), PendingCode {
+                session,
+                exp: now_unix_secs() + 60,
+                code_challenge: oauth_state.code_challenge,
+            });
         }
-    }
-
-    let install_url = state.config.install_url();
-    Html(format!(
-        "<h2>StormMCP Cloud Connected ({})</h2>\
-         <p>1. Make sure you installed the GitHub App on the repositories you want to grant access to: \
-         <a href=\"{}\" target=\"_blank\">Install / Configure StormMCP GitHub App</a></p>\
-         <p>2. If your MCP client asks for a Bearer token manually, copy this token:</p>\
-         <pre style=\"word-break:break-all;background:#111;color:#0f0;padding:12px;\">{}</pre>",
-        login, install_url, signed_token
-    ))
-    .into_response()
+        let separator = if redirect_uri.contains('?') { '&' } else { '?' };
+        let mut target = format!("{}{}code={}", redirect_uri, separator, urlencoding(&authorization_code));
+        if let Some(client_state) = oauth_state.client_state {
+            target.push_str(&format!("&state={}", urlencoding(&client_state)));
+        }
+        Redirect::temporary(&target).into_response()
+    } else {
+        let install_url = state.config.install_url();
+        Html(format!(
+            "<h2>StormMCP Cloud Connected ({})</h2>\\
+             <p>1. Make sure you installed the GitHub App on the repositories you want to grant access to: \\
+             <a href=\\\"{}\\\" target=\\\"_blank\\\">Install / Configure StormMCP GitHub App</a></p>\\
+             <p>2. If your MCP client asks for a Bearer token manually, copy this token:</p>\\
+             <pre style=\\\"word-break:break-all;background:#111;color:#0f0;padding:12px;\\\">{}</pre>",
+            login, install_url, signed_token
+        )).into_response()
+    };
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("storm_oauth_state=; HttpOnly; Secure; SameSite=Lax; Path=/oauth/callback; Max-Age=0"),
+    );
+    response
 }
 
 async fn oauth_token(
     State(state): State<AppState>,
     Form(form): Form<TokenForm>,
 ) -> Response {
-    match verify_user_session(&form.code, &state.config.session_secret) {
-        Ok(_) => Json(json!({
-            "access_token": form.code,
-            "token_type": "Bearer",
-            "expires_in": 30 * 24 * 3600
-        }))
-        .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": e }))).into_response(),
+    let mut codes = state.pending_codes.lock().await;
+    let Some(pending) = codes.get(&form.code).cloned() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
+    };
+    if pending.exp <= now_unix_secs() {
+        codes.remove(&form.code);
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": "Authorization code expired" }))).into_response();
     }
+    if let Some(expected_challenge) = pending.code_challenge.as_deref() {
+        let Some(verifier) = form.code_verifier.as_deref().filter(|value| valid_pkce_verifier(value)) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": "A valid PKCE code_verifier is required" }))).into_response();
+        };
+        if pkce_s256(verifier) != expected_challenge {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant", "error_description": "PKCE verification failed" }))).into_response();
+        }
+    }
+    let pending = codes.remove(&form.code).expect("authorization code remains while map lock is held");
+    drop(codes);
+
+    let access_token = match sign_payload(&pending.session, &state.config.session_secret) {
+        Ok(token) => token,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+    };
+    let mut response = Json(json!({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": pending.session.exp.saturating_sub(now_unix_secs())
+    })).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    response
 }
 
 async fn mcp_endpoint(
@@ -288,6 +391,33 @@ async fn mcp_endpoint(
     Json(body).into_response()
 }
 
+fn random_urlsafe_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|error| format!("Secure random generation failed: {}", error))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn valid_pkce_challenge(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn valid_pkce_verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
+}
+
+fn pkce_s256(verifier: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(header::COOKIE)?.to_str().ok()?.split(';').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        (key == name).then(|| value.to_string())
+    })
+}
+
 fn unauthorized_response(config: &CloudConfig) -> Response {
     let www = format!(
         "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
@@ -303,6 +433,28 @@ fn unauthorized_response(config: &CloudConfig) -> Response {
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn pkce_s256_matches_rfc_7636_vector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(pkce_s256(verifier), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert!(valid_pkce_verifier(verifier));
+        assert!(!valid_pkce_verifier("short"));
+        assert!(valid_pkce_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+    }
+
+    #[test]
+    fn cookie_parser_matches_exact_cookie_name() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_static("a=1; storm_oauth_state=opaque-state; b=2"));
+        assert_eq!(cookie_value(&headers, "storm_oauth_state").as_deref(), Some("opaque-state"));
+        assert_eq!(cookie_value(&headers, "state").as_deref(), None);
+    }
 }
 
 fn urlencoding(input: &str) -> String {
