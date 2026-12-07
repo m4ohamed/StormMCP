@@ -32,6 +32,7 @@ struct AppState {
     sessions: SessionManager,
     oauth_states: Arc<Mutex<HashMap<String, OAuthState>>>,
     pending_codes: Arc<Mutex<HashMap<String, PendingCode>>>,
+    refresh_tokens: Arc<Mutex<HashMap<String, RefreshGrant>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +41,13 @@ struct PendingCode {
     exp: u64,
     redirect_uri: String,
     code_challenge: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RefreshGrant {
+    github_user_id: u64,
+    github_login: String,
+    exp: u64,
 }
 
 #[derive(Deserialize)]
@@ -58,9 +66,11 @@ struct CallbackQuery {
 
 #[derive(Deserialize)]
 struct TokenForm {
-    code: String,
+    grant_type: Option<String>,
+    code: Option<String>,
     redirect_uri: Option<String>,
     code_verifier: Option<String>,
+    refresh_token: Option<String>,
 }
 
 #[tokio::main]
@@ -87,6 +97,7 @@ async fn main() {
         sessions,
         oauth_states: Arc::new(Mutex::new(HashMap::new())),
         pending_codes: Arc::new(Mutex::new(HashMap::new())),
+        refresh_tokens: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let allowed_origins = config.allowed_origins.iter()
@@ -148,7 +159,7 @@ async fn oauth_authorization_server(State(state): State<AppState>) -> impl IntoR
         "authorization_endpoint": format!("{}/oauth/authorize", base),
         "token_endpoint": format!("{}/oauth/token", base),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"]
     }))
@@ -237,7 +248,7 @@ async fn oauth_callback(
     let session = UserSession {
         github_user_id: user_id,
         github_login: login.clone(),
-        exp: now_unix_secs() + 30 * 24 * 3600,
+        exp: now_unix_secs() + 3600,
     };
     let signed_token = match sign_payload(&session, &state.config.session_secret) {
         Ok(token) => token,
@@ -269,14 +280,32 @@ async fn oauth_callback(
         }
         Redirect::temporary(&target).into_response()
     } else {
+        let refresh_token = match random_urlsafe_token() {
+            Ok(value) => value,
+            Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+        };
+        {
+            let mut refreshes = state.refresh_tokens.lock().await;
+            refreshes.retain(|_, grant| grant.exp > now_unix_secs());
+            if refreshes.len() >= 1024 {
+                return (StatusCode::SERVICE_UNAVAILABLE, "Too many active refresh tokens").into_response();
+            }
+            refreshes.insert(refresh_token.clone(), RefreshGrant {
+                github_user_id: session.github_user_id,
+                github_login: session.github_login.clone(),
+                exp: now_unix_secs() + 30 * 24 * 3600,
+            });
+        }
         let install_url = state.config.install_url();
         Html(format!(
             "<h2>StormMCP Cloud Connected ({})</h2>\\
              <p>1. Make sure you installed the GitHub App on the repositories you want to grant access to: \\
              <a href=\\\"{}\\\" target=\\\"_blank\\\">Install / Configure StormMCP GitHub App</a></p>\\
-             <p>2. If your MCP client asks for a Bearer token manually, copy this token:</p>\\
+             <p>2. Access token (expires in 1 hour):</p>\\
+             <pre style=\\\"word-break:break-all;background:#111;color:#0f0;padding:12px;\\\">{}</pre>\\
+             <p>Refresh token (30 days, rotating):</p>\\
              <pre style=\\\"word-break:break-all;background:#111;color:#0f0;padding:12px;\\\">{}</pre>",
-            login, install_url, signed_token
+            login, install_url, signed_token, refresh_token
         )).into_response()
     };
     response.headers_mut().insert(
@@ -292,22 +321,85 @@ async fn oauth_token(
     State(state): State<AppState>,
     Form(form): Form<TokenForm>,
 ) -> Response {
-    let session = {
-        let mut codes = state.pending_codes.lock().await;
-        match consume_pending_code(
-            &mut codes,
-            &form.code,
-            form.redirect_uri.as_deref(),
-            form.code_verifier.as_deref(),
-            now_unix_secs(),
-        ) {
-            Ok(session) => session,
-            Err(error) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({
-                    "error": "invalid_grant",
-                    "error_description": error
-                }))).into_response();
+    let now = now_unix_secs();
+    let (session, refresh_token) = match form.grant_type.as_deref() {
+        Some("authorization_code") => {
+            let Some(code) = form.code.as_deref() else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_request", "error_description": "Missing code" }))).into_response();
+            };
+            let session = {
+                let mut codes = state.pending_codes.lock().await;
+                match consume_pending_code(
+                    &mut codes,
+                    code,
+                    form.redirect_uri.as_deref(),
+                    form.code_verifier.as_deref(),
+                    now,
+                ) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        return (StatusCode::BAD_REQUEST, Json(json!({
+                            "error": "invalid_grant",
+                            "error_description": error
+                        }))).into_response();
+                    }
+                }
+            };
+            let refresh_token = match random_urlsafe_token() {
+                Ok(value) => value,
+                Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+            };
+            {
+                let mut refreshes = state.refresh_tokens.lock().await;
+                refreshes.retain(|_, grant| grant.exp > now);
+                if refreshes.len() >= 1024 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "Too many active refresh tokens").into_response();
+                }
+                refreshes.insert(refresh_token.clone(), RefreshGrant {
+                    github_user_id: session.github_user_id,
+                    github_login: session.github_login.clone(),
+                    exp: now + 30 * 24 * 3600,
+                });
             }
+            (session, refresh_token)
+        }
+        Some("refresh_token") => {
+            let Some(old_refresh_token) = form.refresh_token.as_deref() else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_request", "error_description": "Missing refresh_token" }))).into_response();
+            };
+            let grant = {
+                let mut refreshes = state.refresh_tokens.lock().await;
+                match consume_refresh_token(&mut refreshes, old_refresh_token, now) {
+                    Ok(grant) => grant,
+                    Err(error) => {
+                        return (StatusCode::BAD_REQUEST, Json(json!({
+                            "error": "invalid_grant",
+                            "error_description": error
+                        }))).into_response();
+                    }
+                }
+            };
+            let new_refresh_token = match random_urlsafe_token() {
+                Ok(value) => value,
+                Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+            };
+            {
+                let mut refreshes = state.refresh_tokens.lock().await;
+                refreshes.insert(new_refresh_token.clone(), grant.clone());
+            }
+            (
+                UserSession {
+                    github_user_id: grant.github_user_id,
+                    github_login: grant.github_login,
+                    exp: now + 3600,
+                },
+                new_refresh_token,
+            )
+        }
+        _ => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": "unsupported_grant_type"
+            }))).into_response();
         }
     };
 
@@ -318,7 +410,8 @@ async fn oauth_token(
     let mut response = Json(json!({
         "access_token": access_token,
         "token_type": "Bearer",
-        "expires_in": session.exp.saturating_sub(now_unix_secs())
+        "expires_in": session.exp.saturating_sub(now_unix_secs()),
+        "refresh_token": refresh_token
     })).into_response();
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
@@ -394,6 +487,22 @@ async fn mcp_endpoint(
     };
 
     Json(body).into_response()
+}
+
+fn consume_refresh_token(
+    tokens: &mut HashMap<String, RefreshGrant>,
+    token: &str,
+    now: u64,
+) -> Result<RefreshGrant, String> {
+    let Some(grant) = tokens.get(token) else {
+        return Err("Refresh token is invalid or already used".to_string());
+    };
+    if grant.exp <= now {
+        tokens.remove(token);
+        return Err("Refresh token expired".to_string());
+    }
+    tokens.remove(token)
+        .ok_or_else(|| "Refresh token is invalid or already used".to_string())
 }
 
 fn consume_pending_code(
@@ -529,6 +638,27 @@ mod security_tests {
         });
         assert!(consume_pending_code(&mut codes, "expired", Some("https://client.example/callback"), None, 100).is_err());
         assert!(!codes.contains_key("expired"));
+    }
+
+    #[test]
+    fn refresh_tokens_rotate_once_and_expire() {
+        let grant = RefreshGrant {
+            github_user_id: 42,
+            github_login: "tester".to_string(),
+            exp: 500,
+        };
+        let mut tokens = HashMap::new();
+        tokens.insert("refresh-one".to_string(), grant.clone());
+
+        assert_eq!(consume_refresh_token(&mut tokens, "refresh-one", 100).unwrap().github_user_id, 42);
+        assert!(consume_refresh_token(&mut tokens, "refresh-one", 100).is_err());
+
+        tokens.insert("expired-refresh".to_string(), RefreshGrant {
+            exp: 99,
+            ..grant
+        });
+        assert!(consume_refresh_token(&mut tokens, "expired-refresh", 100).is_err());
+        assert!(!tokens.contains_key("expired-refresh"));
     }
 
     #[test]
