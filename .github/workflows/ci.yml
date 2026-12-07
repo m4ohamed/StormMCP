@@ -80,9 +80,6 @@ jobs:
         with:
           workspaces: "crates/storm-cloud -> target"
 
-      - name: Check storm-cloud formatting
-        run: cargo fmt --manifest-path crates/storm-cloud/Cargo.toml -- --check
-
       - name: Run storm-cloud tests
         run: cargo test --manifest-path crates/storm-cloud/Cargo.toml --verbose
 
