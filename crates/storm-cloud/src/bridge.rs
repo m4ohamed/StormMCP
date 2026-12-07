@@ -543,10 +543,9 @@ async fn run_git_with_token(
     token: &str,
 ) -> Result<String, String> {
     let credentials = format!("x-access-token:{}", token);
-    let auth_header = format!(
-        "AUTHORIZATION: basic {}",
-        base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
-    );
+    let encoded_credentials =
+        base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes());
+    let auth_header = format!("AUTHORIZATION: basic {}", encoded_credentials);
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)
@@ -561,6 +560,7 @@ async fn run_git_with_token(
         let stderr = String::from_utf8_lossy(&out.stderr);
         let sanitized = scrub_tokens(&stderr)
             .replace(token, "[REDACTED]")
+            .replace(&encoded_credentials, "[REDACTED]")
             .replace(&auth_header, "[REDACTED]");
         return Err(format!("authenticated git command failed: {}", sanitized.trim()));
     }
