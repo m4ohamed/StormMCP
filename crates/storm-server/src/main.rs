@@ -1932,7 +1932,7 @@ fn handle_tool_call(
                     "operationId": op_index,
                     "message": "Only the selected operation was repaired. The complete saved batch has been revalidated in memory; no workspace files were modified.",
                     "preview": compact_batch_preview(&validation, false),
-                    "remainingOperations": plan.edits.len()
+                    "operationCount": plan.edits.len()
                 }));
             }
 
@@ -2016,7 +2016,7 @@ fn handle_tool_call(
                     "planId": id,
                     "expiresInSecs": BATCH_REPAIR_TTL.as_secs(),
                     "preview": compact_preview,
-                    "repairInstructions": "If validation fails, call storm_edit_batch with action='repair', this planId, zero-based operationId, and replacement newText. Then commit using action='commit' and planId."
+                    "repairInstructions": "If validation fails, call storm_edit_batch with action='repair', this planId, zero-based operationId, and only the corrected fields (newText, oldText, and/or filePath). Then commit using action='commit' and planId."
                 }));
             }
 
