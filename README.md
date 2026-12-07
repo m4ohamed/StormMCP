@@ -11,6 +11,16 @@ StormMCP separates fast syntax safety from compiler/type-level verification:
 1. **Tier 1 — Sub-millisecond Tree-Sitter AST Guard (built into all edit tools):** `storm_edit_tx`, `storm_edit_batch`, and `storm_edit_symbol` parse the candidate edit in memory and compare syntax-error multisets before touching disk. Any newly introduced syntax error triggers an automatic atomic rollback (0 bytes modified). Valid edits commit via sibling temp file + `sync_all()` + `fs::rename` while preserving Unix file permissions.
 2. **Tier 2 — Automatic Semantic Rollback Gate (`verify: "check"` & disk-backed `storm_undo`):** Pass `verify: "check"` to `storm_edit_tx`, `storm_edit_symbol`, or `storm_edit_batch` to run the auto-detected compiler/type-checker (`cargo check`, `dart analyze`, `tsc`, `pytest`, `dotnet build`, `go vet`, `mvn`, `gradle`) with a bounded timeout and **automatically roll back all modified files** if compilation fails. Every committed edit also receives a disk-persisted `tx_id` that survives restarts and can be reverted atomically via `storm_undo`.
 
+### Incremental repair for multi-file batches
+
+For large edits, use a repair plan so a rejected operation does not require resending every edit:
+
+1. Call `storm_edit_batch` with `action: "preview"` and the full `edits` array. It validates in memory, writes nothing, and returns a short-lived `planId`.
+2. If one operation is wrong, call the same tool with `action: "repair"`, `planId`, its zero-based `operationId`, and the corrected `newText`. You may also correct `oldText` and `filePath`. The complete plan is revalidated in memory after each repair.
+3. Call with `action: "commit"`, `planId`, and the desired `verify` mode. StormMCP rechecks the saved file fingerprints, creates normal WAL snapshots, and sends the complete plan through the existing all-or-nothing batch commit path.
+
+Plans are process-local, expire after 10 minutes, are capped at 32 stored plans / 256 operations / 2 MB per plan, and are cleared when the active workspace changes. A process restart discards pending plans; no plan is ever partially committed. If a target file changes after preview, the plan is rejected and must be previewed again. The fingerprint check protects against stale plans but is not an OS-level compare-and-swap against an external process racing between the final check and file replacement; avoid concurrent external writers during commit.
+
 ## Durability Guarantees & Limits
 
 - **What StormMCP guarantees:** All 6 write tools (`storm_edit_tx`, `storm_edit_symbol`, `storm_edit_batch`, `storm_create_file`, `storm_delete_file`, `storm_rename_file`) write pre-edit snapshots to a per-workspace Write-Ahead Log (`Prepared`) before touching workspace files, fail closed if WAL preparation or commit fails, preserve corrupted WAL files without overwriting them, and automatically roll back incomplete transactions on startup. Neither `undo()` nor rollback `discard()` reports clean success if updating the on-disk WAL fails.
