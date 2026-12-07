@@ -325,14 +325,15 @@ fn e2e_batch_repair_updates_only_failed_operation_then_commits_atomically() {
 
     assert_eq!(responses.len(), 3);
     let preview = parse_tool_payload(&responses[0]);
-    assert_eq!(preview["preview"]["committed"].as_bool(), Some(false));
-    assert_eq!(preview["preview"]["files_modified"].as_u64(), Some(0));
+    assert_eq!(preview["preview"]["valid"].as_bool(), Some(false));
+    assert_eq!(preview["preview"]["filesModified"].as_u64(), Some(0));
+    assert_eq!(preview["preview"]["failedOperations"][0]["operationId"].as_u64(), Some(1));
 
     let repaired = parse_tool_payload(&responses[1]);
     assert_eq!(repaired["operationId"].as_u64(), Some(1));
-    assert_eq!(repaired["preview"]["committed"].as_bool(), Some(false));
-    assert_eq!(repaired["preview"]["dry_run"].as_bool(), Some(true));
-    assert_eq!(repaired["preview"]["files_modified"].as_u64(), Some(0));
+    assert_eq!(repaired["preview"]["valid"].as_bool(), Some(true));
+    assert_eq!(repaired["preview"]["filesModified"].as_u64(), Some(0));
+    assert_eq!(repaired["preview"]["failedOperations"].as_array().unwrap().len(), 0);
     assert!(repaired["message"].as_str().unwrap().contains("Only the selected operation"));
 
     assert!(responses[2]["result"].get("isError").is_none());
