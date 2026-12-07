@@ -324,7 +324,6 @@ pub fn tool_definitions() -> Value {
                         "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" },
                         "dryRun": { "type": "boolean", "description": "Validate all edits and return unified diffs without writing to disk (default: false)" }
                     },
-                    "required": ["edits"]
                 }
             },
             {
