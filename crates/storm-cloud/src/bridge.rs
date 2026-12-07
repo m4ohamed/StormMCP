@@ -234,7 +234,7 @@ impl SessionManager {
             "https://x-access-token:{}@github.com/{}/{}.git",
             scoped.token, owner, repo
         );
-        run_git(
+        if let Err(error) = run_git(
             &[
                 "clone",
                 "--depth",
@@ -246,11 +246,25 @@ impl SessionManager {
             ],
             &ws_dir,
         )
-        .await?;
+        .await
+        {
+            // A failed clone may still leave a partial .git/config containing the token.
+            let _ = std::fs::remove_dir_all(&ws_dir);
+            return Err(error);
+        }
 
-        // Scrub token from .git/config immediately so it never persists on disk.
+        // Do not continue unless the credential-bearing clone URL was removed from disk.
         let clean_url = format!("https://github.com/{}/{}.git", owner, repo);
-        let _ = run_git(&["remote", "set-url", "origin", &clean_url], &ws_dir).await;
+        if let Err(error) = run_git(&["remote", "set-url", "origin", &clean_url], &ws_dir).await {
+            let cleanup = std::fs::remove_dir_all(&ws_dir);
+            return Err(match cleanup {
+                Ok(()) => format!("Refusing to keep workspace because token scrubbing failed: {}", error),
+                Err(cleanup_error) => format!(
+                    "Token scrubbing failed ({}); workspace cleanup also failed: {}",
+                    error, cleanup_error
+                ),
+            });
+        }
         let _ = run_git(&["config", "user.name", &session.github_login], &ws_dir).await;
         let noreply = format!(
             "{}+{}@users.noreply.github.com",
