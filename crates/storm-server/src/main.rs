@@ -32,6 +32,8 @@ use workspace::{is_test_path, WorkspaceIndex};
 
 const MAX_OUTPUT_BYTES: usize = 60_000;
 const BATCH_REPAIR_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_BATCH_PLAN_EDITS: usize = 256;
+const MAX_BATCH_PLAN_BYTES: usize = 2_000_000;
 static BATCH_REPAIR_PLANS: OnceLock<Mutex<BTreeMap<String, BatchRepairPlan>>> = OnceLock::new();
 static NEXT_BATCH_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1955,6 +1957,9 @@ fn handle_tool_call(
             }
 
             if action == "preview" {
+                if arr.len() > MAX_BATCH_PLAN_EDITS { return err_text(format!("Batch plan exceeds the {}-operation limit", MAX_BATCH_PLAN_EDITS)); }
+                let plan_bytes = serde_json::to_vec(arr).map(|bytes| bytes.len()).unwrap_or(usize::MAX);
+                if plan_bytes > MAX_BATCH_PLAN_BYTES { return err_text(format!("Batch plan exceeds the {}-byte storage limit", MAX_BATCH_PLAN_BYTES)); }
                 let preview = apply_transactional_batch(&items, mode != VerifyMode::None, true);
                 let id = format!("batch-plan-{:016x}", NEXT_BATCH_PLAN_ID.fetch_add(1, Ordering::Relaxed));
                 let plan = BatchRepairPlan { edits: arr.clone(), file_hashes: plan_hashes, created_at: Instant::now() };
@@ -2115,6 +2120,7 @@ fn handle_tool_call(
                 return err_text(format!("Directory does not exist: '{}'", p));
             }
             index.set_root(new_root);
+            if let Ok(mut plans) = batch_plan_store().lock() { plans.clear(); }
             *journal = EditJournal::for_workspace(&index.canonical_root);
             let wal_error = journal.ensure_write_allowed().err();
             let wal_locked = wal_error.is_some();
@@ -2388,6 +2394,26 @@ fn dispatch_jsonrpc_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_repair_plan_rejects_files_changed_after_preview() {
+        let tmp = std::env::temp_dir().join("storm_batch_plan_stale_guard");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("target.rs");
+        fs::write(&target, "before").unwrap();
+        let plan = BatchRepairPlan {
+            edits: vec![json!({ "filePath": "target.rs", "oldText": "before", "newText": "after" })],
+            file_hashes: [(target.clone(), content_fingerprint(b"before"))].into_iter().collect(),
+            created_at: Instant::now(),
+        };
+        assert!(batch_plan_files_unchanged(&plan).is_ok());
+        fs::write(&target, "external change").unwrap();
+        let error = batch_plan_files_unchanged(&plan).unwrap_err();
+        assert!(error.contains("STALE BATCH PLAN"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "external change");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn finalize_edit_tx_retains_journal_entry_on_partial_semantic_rollback_failure() {
