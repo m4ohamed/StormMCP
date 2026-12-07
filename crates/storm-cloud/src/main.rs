@@ -38,6 +38,7 @@ struct AppState {
 struct PendingCode {
     session: UserSession,
     exp: u64,
+    redirect_uri: String,
     code_challenge: Option<String>,
 }
 
@@ -58,6 +59,7 @@ struct CallbackQuery {
 #[derive(Deserialize)]
 struct TokenForm {
     code: String,
+    redirect_uri: Option<String>,
     code_verifier: Option<String>,
 }
 
@@ -256,6 +258,7 @@ async fn oauth_callback(
             codes.insert(authorization_code.clone(), PendingCode {
                 session,
                 exp: now_unix_secs() + 60,
+                redirect_uri: redirect_uri.clone(),
                 code_challenge: oauth_state.code_challenge,
             });
         }
@@ -291,7 +294,13 @@ async fn oauth_token(
 ) -> Response {
     let session = {
         let mut codes = state.pending_codes.lock().await;
-        match consume_pending_code(&mut codes, &form.code, form.code_verifier.as_deref(), now_unix_secs()) {
+        match consume_pending_code(
+            &mut codes,
+            &form.code,
+            form.redirect_uri.as_deref(),
+            form.code_verifier.as_deref(),
+            now_unix_secs(),
+        ) {
             Ok(session) => session,
             Err(error) => {
                 return (StatusCode::BAD_REQUEST, Json(json!({
@@ -390,6 +399,7 @@ async fn mcp_endpoint(
 fn consume_pending_code(
     codes: &mut HashMap<String, PendingCode>,
     code: &str,
+    redirect_uri: Option<&str>,
     verifier: Option<&str>,
     now: u64,
 ) -> Result<UserSession, String> {
@@ -399,6 +409,9 @@ fn consume_pending_code(
     if pending.exp <= now {
         codes.remove(code);
         return Err("Authorization code expired".to_string());
+    }
+    if redirect_uri != Some(pending.redirect_uri.as_str()) {
+        return Err("redirect_uri does not match the authorization request".to_string());
     }
     if let Some(expected_challenge) = pending.code_challenge.as_deref() {
         let Some(verifier) = verifier.filter(|value| valid_pkce_verifier(value)) else {
@@ -482,22 +495,24 @@ mod security_tests {
         codes.insert("one-time".to_string(), PendingCode {
             session: session.clone(),
             exp: 500,
+            redirect_uri: "https://client.example/callback".to_string(),
             code_challenge: Some(pkce_s256(verifier)),
         });
 
-        assert!(consume_pending_code(&mut codes, "one-time", None, 100).is_err());
+        assert!(consume_pending_code(&mut codes, "one-time", Some("https://client.example/callback"), None, 100).is_err());
         assert!(codes.contains_key("one-time"), "failed PKCE must not consume the code");
-        assert!(consume_pending_code(&mut codes, "one-time", Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjY"), 100).is_err());
+        assert!(consume_pending_code(&mut codes, "one-time", Some("https://client.example/callback"), Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjY"), 100).is_err());
         assert!(codes.contains_key("one-time"));
-        assert_eq!(consume_pending_code(&mut codes, "one-time", Some(verifier), 100).unwrap(), session);
+        assert_eq!(consume_pending_code(&mut codes, "one-time", Some("https://client.example/callback"), Some(verifier), 100).unwrap(), session);
         assert!(consume_pending_code(&mut codes, "one-time", Some(verifier), 100).is_err());
 
         codes.insert("expired".to_string(), PendingCode {
             session,
             exp: 99,
+            redirect_uri: "https://client.example/callback".to_string(),
             code_challenge: None,
         });
-        assert!(consume_pending_code(&mut codes, "expired", None, 100).is_err());
+        assert!(consume_pending_code(&mut codes, "expired", Some("https://client.example/callback"), None, 100).is_err());
         assert!(!codes.contains_key("expired"));
     }
 
