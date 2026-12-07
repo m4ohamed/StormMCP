@@ -2,6 +2,13 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Incremental atomic batch repair (storm_edit_batch):** Added process-local preview / repair / commit plan flow. A rejected operation can be corrected by zero-based operationId without resending the full edit array; optional oldText and filePath corrections are supported. The complete plan is revalidated before the existing WAL-backed all-or-nothing commit. Preview/repair diagnostics are compact by default; full diffs are opt-in via includeDiff.
+- **Stale-plan protection and bounds:** Plans expire after 10 minutes, are capped by count, operation count, and serialized size, and are invalidated when target file fingerprints change or the workspace is switched. Added end-to-end repair/commit coverage and a stale-file fingerprint regression test.
+
+
 ## [0.9.9] - 2026-12-04
 
 ### Fixed

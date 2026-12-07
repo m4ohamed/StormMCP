@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod manifest;
 mod protocol;
 mod runner;
@@ -17,7 +19,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use storm_ast::parse_source;
 use storm_editor::{
     JournalHealth,
@@ -29,6 +33,73 @@ use storm_spectral::{detect_jl_semantic_clones, estimate_tokens};
 use workspace::{is_test_path, WorkspaceIndex};
 
 const MAX_OUTPUT_BYTES: usize = 60_000;
+const BATCH_REPAIR_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_BATCH_PLAN_EDITS: usize = 256;
+const MAX_BATCH_PLAN_BYTES: usize = 2_000_000;
+static BATCH_REPAIR_PLANS: OnceLock<Mutex<BTreeMap<String, BatchRepairPlan>>> = OnceLock::new();
+static NEXT_BATCH_PLAN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct BatchRepairPlan {
+    edits: Vec<Value>,
+    file_hashes: BTreeMap<PathBuf, u64>,
+    verify_syntax: bool,
+    created_at: Instant,
+}
+
+fn batch_plan_store() -> &'static Mutex<BTreeMap<String, BatchRepairPlan>> {
+    BATCH_REPAIR_PLANS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn batch_plan_files_unchanged(plan: &BatchRepairPlan) -> Result<(), String> {
+    for (path, expected) in &plan.file_hashes {
+        let bytes = fs::read(path).map_err(|e| format!("Cannot re-read '{}' before batch repair/commit: {}", path.display(), e))?;
+        if content_fingerprint(&bytes) != *expected {
+            return Err(format!("STALE BATCH PLAN: '{}' changed after preview. Create a new preview; the saved plan was not applied.", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn prune_batch_repair_plans(plans: &mut BTreeMap<String, BatchRepairPlan>) {
+    plans.retain(|_, plan| plan.created_at.elapsed() <= BATCH_REPAIR_TTL);
+    while plans.len() > 32 {
+        let oldest = plans.iter().min_by_key(|(_, plan)| plan.created_at).map(|(id, _)| id.clone());
+        if let Some(id) = oldest { plans.remove(&id); } else { break; }
+    }
+}
+fn compact_batch_preview(result: &BatchTxResult, include_diff: bool) -> Value {
+    let failed_operations: Vec<Value> = result
+        .results
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !item.message.starts_with("Dry-run validated by Tree-Sitter AST."))
+        .map(|(operation_id, item)| json!({
+            "operationId": operation_id,
+            "file": item.file,
+            "message": item.message,
+            "syntaxErrors": item.syntax_errors
+        }))
+        .collect();
+    let summary = json!({
+        "valid": !result.rolled_back,
+        "operationCount": result.results.len(),
+        "failedOperations": failed_operations,
+        "filesModified": 0,
+        "message": result.message
+    });
+    if include_diff { json!({ "summary": summary, "diffPreview": result }) } else { summary }
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifyMode {
@@ -1797,20 +1868,105 @@ fn handle_tool_call(
             ok_json(&report)
         }
         "storm_edit_batch" => {
-            let Some(arr) = args.get("edits").and_then(|v| v.as_array()) else {
-                return err_text("Missing required argument: edits (array)");
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("commit");
+            let plan_id = args.get("planId").and_then(|v| v.as_str()).map(str::to_owned);
+
+            if action == "repair" {
+                let Some(id) = plan_id.as_deref() else { return err_text("repair requires planId"); };
+                let Some(operation_id) = args.get("operationId").and_then(Value::as_u64) else {
+                    return err_text("repair requires numeric operationId (zero-based)");
+                };
+                let Ok(op_index) = usize::try_from(operation_id) else {
+                    return err_text("operationId is too large for this platform");
+                };
+                let replacement_new_text = args.get("newText").and_then(|v| v.as_str());
+                let replacement_old_text = args.get("oldText").and_then(|v| v.as_str());
+                let replacement_file_path = args.get("filePath").and_then(|v| v.as_str());
+                if replacement_new_text.is_none() && replacement_old_text.is_none() && replacement_file_path.is_none() {
+                    return err_text("repair requires at least one of newText, oldText, or filePath");
+                }
+                let mut plans = match batch_plan_store().lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
+                };
+                prune_batch_repair_plans(&mut plans);
+                let Some(plan) = plans.get_mut(id) else { return err_text("Unknown or expired planId; create a new preview"); };
+                if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                if plan.edits.get(op_index).is_none() {
+                    return err_text("operationId is outside this plan");
+                }
+                if let Some(file_path) = replacement_file_path {
+                    let resolved = match index.resolve_safe(file_path) {
+                        Ok(path) => path,
+                        Err(e) => return err_text(format!("Repaired filePath rejected: {}", e)),
+                    };
+                    if let Err(e) = fs::read(&resolved) {
+                        return err_text(format!("Cannot read repaired target: {}", e));
+                    }
+                }
+                if let Some(old_text) = replacement_old_text {
+                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["oldText"] = Value::String(old_text.to_string()); }
+                }
+                if let Some(file_path) = replacement_file_path {
+                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["filePath"] = Value::String(file_path.to_string()); }
+                }
+                if let Some(new_text) = replacement_new_text {
+                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["newText"] = Value::String(new_text.to_string()); }
+                }
+
+                let mut repair_items = Vec::with_capacity(plan.edits.len());
+                let mut refreshed_hashes = BTreeMap::new();
+                for (i, entry) in plan.edits.iter().enumerate() {
+                    let Some(rel) = entry.get("filePath").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no filePath", i)); };
+                    let Some(old_text) = entry.get("oldText").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no oldText", i)); };
+                    let Some(new_text) = entry.get("newText").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no newText", i)); };
+                    let path = match index.resolve_safe(rel) { Ok(path) => path, Err(e) => return err_text(format!("Plan operation #{} path rejected: {}", i, e)) };
+                    let bytes = match fs::read(&path) { Ok(bytes) => bytes, Err(e) => return err_text(format!("Plan operation #{} cannot read '{}': {}", i, rel, e)) };
+                    refreshed_hashes.insert(path.clone(), content_fingerprint(&bytes));
+                    repair_items.push(BatchEditItem { path, old_text: old_text.to_string(), new_text: new_text.to_string() });
+                }
+                plan.file_hashes = refreshed_hashes;
+                let validation = apply_transactional_batch(&repair_items, plan.verify_syntax, true);
+                return ok_json(&json!({
+                    "planId": id,
+                    "operationId": op_index,
+                    "message": "Only the selected operation was repaired. The complete saved batch has been revalidated in memory; no workspace files were modified.",
+                    "preview": compact_batch_preview(&validation, false),
+                    "operationCount": plan.edits.len()
+                }));
+            }
+
+            let edits_value = if action == "commit" {
+                if let Some(id) = plan_id.as_deref() {
+                    let mut plans = match batch_plan_store().lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
+                    };
+                    prune_batch_repair_plans(&mut plans);
+                    let Some(plan) = plans.get(id) else { return err_text("Unknown or expired planId; create a new preview"); };
+                    if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                    Value::Array(plan.edits.clone())
+                } else {
+                    args.get("edits").cloned().unwrap_or(Value::Null)
+                }
+            } else {
+                args.get("edits").cloned().unwrap_or(Value::Null)
             };
+
+            let Some(arr) = edits_value.as_array() else {
+                return err_text("Missing required argument: edits (array), or planId for commit");
+            };
+            if arr.is_empty() { return err_text("Batch edits cannot be empty"); }
+
             let mode = match parse_verify_mode(args) {
                 Ok(m) => m,
                 Err(e) => return err_text(e),
             };
-            let dry_run = args
-                .get("dryRun")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
+            let dry_run = args.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut items = Vec::with_capacity(arr.len());
             let mut snapshots = Vec::with_capacity(arr.len());
+            let mut plan_hashes = BTreeMap::new();
+
             for (i, entry) in arr.iter().enumerate() {
                 let Some(rel) = entry.get("filePath").and_then(|v| v.as_str()) else {
                     return err_text(format!("Edit #{} missing filePath", i));
@@ -1825,39 +1981,66 @@ fn handle_tool_call(
                     Ok(p) => p,
                     Err(e) => return err_text(format!("Edit #{} rejected: {}", i, e)),
                 };
+                let bytes = match fs::read(&abs) {
+                    Ok(b) => b,
+                    Err(e) => return err_text(format!("Edit #{} cannot read '{}': {}", i, rel, e)),
+                };
+                plan_hashes.insert(abs.clone(), content_fingerprint(&bytes));
                 let snap = match JournalFileSnapshot::present_from_disk(abs.clone()) {
                     Ok(s) => s,
-                    Err(e) => {
-                        return err_text(format!(
-                            "WAL SNAPSHOT FAILED (zero workspace files modified): Edit #{} failed to snapshot '{}': {}",
-                            i, rel, e
-                        ));
-                    }
+                    Err(e) => return err_text(format!("WAL SNAPSHOT FAILED (zero workspace files modified): Edit #{} '{}': {}", i, rel, e)),
                 };
                 snapshots.push(snap);
-                items.push(BatchEditItem {
-                    path: abs,
-                    old_text: old_text.to_string(),
-                    new_text: new_text.to_string(),
-                });
+                items.push(BatchEditItem { path: abs, old_text: old_text.to_string(), new_text: new_text.to_string() });
             }
 
-            let prepared_tx_id =
-                match prepare_wal_tx("storm_edit_batch", dry_run, &snapshots, journal) {
-                    Ok(id) => id,
-                    Err(err_val) => return err_val,
+            if action == "preview" {
+                if arr.len() > MAX_BATCH_PLAN_EDITS { return err_text(format!("Batch plan exceeds the {}-operation limit", MAX_BATCH_PLAN_EDITS)); }
+                let plan_bytes = serde_json::to_vec(arr).map(|bytes| bytes.len()).unwrap_or(usize::MAX);
+                if plan_bytes > MAX_BATCH_PLAN_BYTES { return err_text(format!("Batch plan exceeds the {}-byte storage limit", MAX_BATCH_PLAN_BYTES)); }
+                let preview = apply_transactional_batch(&items, mode != VerifyMode::None, true);
+                let compact_preview = compact_batch_preview(
+                    &preview,
+                    args.get("includeDiff").and_then(Value::as_bool).unwrap_or(false),
+                );
+                let id = format!("batch-plan-{:016x}", NEXT_BATCH_PLAN_ID.fetch_add(1, Ordering::Relaxed));
+                let plan = BatchRepairPlan { edits: arr.clone(), file_hashes: plan_hashes, verify_syntax: mode != VerifyMode::None, created_at: Instant::now() };
+                let mut plans = match batch_plan_store().lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
                 };
+                prune_batch_repair_plans(&mut plans);
+                plans.insert(id.clone(), plan);
+                prune_batch_repair_plans(&mut plans);
+                return ok_json(&json!({
+                    "planId": id,
+                    "expiresInSecs": BATCH_REPAIR_TTL.as_secs(),
+                    "preview": compact_preview,
+                    "repairInstructions": "If validation fails, call storm_edit_batch with action='repair', this planId, zero-based operationId, and only the corrected fields (newText, oldText, and/or filePath). Then commit using action='commit' and planId."
+                }));
+            }
+
+            if action != "commit" { return err_text("action must be one of: preview, repair, commit"); }
+            if let Some(id) = plan_id.as_deref() {
+                if let Ok(mut plans) = batch_plan_store().lock() {
+                    if let Some(plan) = plans.get(id) {
+                        if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                    }
+                }
+            }
+
+            let prepared_tx_id = match prepare_wal_tx("storm_edit_batch", dry_run, &snapshots, journal) {
+                Ok(id) => id,
+                Err(err_val) => return err_val,
+            };
             let res = apply_transactional_batch(&items, mode != VerifyMode::None, dry_run);
-            finalize_edit_tx(
-                "storm_edit_batch",
-                res,
-                mode,
-                args,
-                snapshots,
-                prepared_tx_id,
-                index,
-                journal,
-            )
+            let output = finalize_edit_tx("storm_edit_batch", res, mode, args, snapshots, prepared_tx_id, index, journal);
+            if let Some(id) = plan_id {
+                if !dry_run && !output.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+                    if let Ok(mut plans) = batch_plan_store().lock() { plans.remove(&id); }
+                }
+            }
+            output
         }
         "storm_undo" => {
             let tx_id = args.get("txId").and_then(|v| v.as_str());
@@ -1980,6 +2163,7 @@ fn handle_tool_call(
                 return err_text(format!("Directory does not exist: '{}'", p));
             }
             index.set_root(new_root);
+            if let Ok(mut plans) = batch_plan_store().lock() { plans.clear(); }
             *journal = EditJournal::for_workspace(&index.canonical_root);
             let wal_error = journal.ensure_write_allowed().err();
             let wal_locked = wal_error.is_some();
@@ -2253,6 +2437,27 @@ fn dispatch_jsonrpc_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_repair_plan_rejects_files_changed_after_preview() {
+        let tmp = std::env::temp_dir().join("storm_batch_plan_stale_guard");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("target.rs");
+        fs::write(&target, "before").unwrap();
+        let plan = BatchRepairPlan {
+            edits: vec![json!({ "filePath": "target.rs", "oldText": "before", "newText": "after" })],
+            file_hashes: [(target.clone(), content_fingerprint(b"before"))].into_iter().collect(),
+            verify_syntax: true,
+            created_at: Instant::now(),
+        };
+        assert!(batch_plan_files_unchanged(&plan).is_ok());
+        fs::write(&target, "external change").unwrap();
+        let error = batch_plan_files_unchanged(&plan).unwrap_err();
+        assert!(error.contains("STALE BATCH PLAN"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "external change");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn finalize_edit_tx_retains_journal_entry_on_partial_semantic_rollback_failure() {

@@ -288,6 +288,65 @@ fn e2e_edit_batch_all_or_nothing_rollback_protects_all_files() {
 }
 
 #[test]
+fn e2e_batch_repair_updates_only_failed_operation_then_commits_atomically() {
+    let ws = make_temp_workspace("batch_repair");
+    let f1 = ws.join("src/a.rs");
+    let f2 = ws.join("src/b.rs");
+    let orig1 = "pub fn a() -> i32 { 1 }\n";
+    let orig2 = "pub fn b() -> i32 { 2 }\n";
+    fs::write(&f1, orig1).unwrap();
+    fs::write(&f2, orig2).unwrap();
+
+    let responses = run_mcp_session(
+        &ws,
+        &[
+            tool_call_req(1, "storm_edit_batch", json!({
+                "action": "preview",
+                "edits": [
+                    { "filePath": "src/a.rs", "oldText": "{ 1 }", "newText": "{ 10 }" },
+                    { "filePath": "src/b.rs", "oldText": "THIS_ANCHOR_IS_WRONG", "newText": "{ 20 }" }
+                ],
+                "verify": "syntax"
+            })),
+            tool_call_req(2, "storm_edit_batch", json!({
+                "action": "repair",
+                "planId": "batch-plan-0000000000000001",
+                "operationId": 1,
+                "oldText": "{ 2 }",
+                "newText": "{ 20 }"
+            })),
+            tool_call_req(3, "storm_edit_batch", json!({
+                "action": "commit",
+                "planId": "batch-plan-0000000000000001",
+                "verify": "syntax"
+            }))
+        ],
+    );
+
+    assert_eq!(responses.len(), 3);
+    let preview = parse_tool_payload(&responses[0]);
+    assert_eq!(preview["preview"]["valid"].as_bool(), Some(false));
+    assert_eq!(preview["preview"]["filesModified"].as_u64(), Some(0));
+    assert_eq!(preview["preview"]["failedOperations"][0]["operationId"].as_u64(), Some(1));
+
+    let repaired = parse_tool_payload(&responses[1]);
+    assert_eq!(repaired["operationId"].as_u64(), Some(1));
+    assert_eq!(repaired["preview"]["valid"].as_bool(), Some(true));
+    assert_eq!(repaired["preview"]["filesModified"].as_u64(), Some(0));
+    assert_eq!(repaired["preview"]["failedOperations"].as_array().unwrap().len(), 0);
+    assert!(repaired["message"].as_str().unwrap().contains("Only the selected operation"));
+
+    assert!(responses[2]["result"].get("isError").is_none());
+    let committed = parse_tool_payload(&responses[2]);
+    assert_eq!(committed["committed"].as_bool(), Some(true));
+    assert_eq!(committed["files_modified"].as_u64(), Some(2));
+    assert_eq!(fs::read_to_string(&f1).unwrap(), "pub fn a() -> i32 { 10 }\n");
+    assert_eq!(fs::read_to_string(&f2).unwrap(), "pub fn b() -> i32 { 20 }\n");
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn e2e_blocks_path_traversal_outside_workspace() {
     let ws = make_temp_workspace("traversal");
     fs::write(ws.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();

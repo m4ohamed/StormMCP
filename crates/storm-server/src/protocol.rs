@@ -295,10 +295,17 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_edit_batch",
                 "annotations": write_tx,
-                "description": "All-or-Nothing Multi-File Atomic Editor: validates all edits in memory, supports `dryRun` unified-diff previews, `verify='check'` compiler rollback across ALL files, and records a single undoable `tx_id`.",
+                "description": "All-or-Nothing Multi-File Atomic Editor with incremental repair plans. Use action=preview to create a short-lived plan, action=repair to replace one zero-based operation, and action=commit with planId to revalidate and atomically apply the complete batch. Plans are invalidated if any target file changes.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "action": { "type": "string", "enum": ["preview", "repair", "commit"], "description": "preview stores an in-memory repair plan; repair replaces one operation; commit revalidates and applies the entire batch (default: commit)" },
+                        "planId": { "type": "string", "description": "Plan identifier returned by preview; required for repair and plan-based commit" },
+                        "includeDiff": { "type": "boolean", "description": "Include full unified diffs in preview output (default: false; omitted to minimize model context)" },
+                        "operationId": { "type": "integer", "minimum": 0, "description": "Zero-based operation index to repair" },
+                        "newText": { "type": "string", "description": "Optional replacement text; action=repair requires at least one of newText, oldText, or filePath" },
+                        "oldText": { "type": "string", "description": "Optional corrected oldText anchor for the selected operation; used with action=repair" },
+                        "filePath": { "type": "string", "description": "Optional corrected workspace-relative target path for the selected operation; used with action=repair" },
                         "edits": {
                             "type": "array",
                             "description": "Ordered list of atomic file edits to commit together",
@@ -318,7 +325,6 @@ pub fn tool_definitions() -> Value {
                         "verifySyntax": { "type": "boolean", "description": "Legacy boolean alias for verify='syntax'/'none' (default: true)" },
                         "dryRun": { "type": "boolean", "description": "Validate all edits and return unified diffs without writing to disk (default: false)" }
                     },
-                    "required": ["edits"]
                 }
             },
             {
