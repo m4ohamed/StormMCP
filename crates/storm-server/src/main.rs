@@ -75,6 +75,28 @@ fn prune_batch_repair_plans(plans: &mut BTreeMap<String, BatchRepairPlan>) {
         if let Some(id) = oldest { plans.remove(&id); } else { break; }
     }
 }
+fn compact_batch_preview(result: &BatchTxResult, include_diff: bool) -> Value {
+    let failed_operations: Vec<Value> = result
+        .results
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !item.message.starts_with("Dry-run validated by Tree-Sitter AST."))
+        .map(|(operation_id, item)| json!({
+            "operationId": operation_id,
+            "file": item.file,
+            "message": item.message,
+            "syntaxErrors": item.syntax_errors
+        }))
+        .collect();
+    let summary = json!({
+        "valid": !result.rolled_back,
+        "operationCount": result.results.len(),
+        "failedOperations": failed_operations,
+        "filesModified": 0,
+        "message": result.message
+    });
+    if include_diff { json!({ "summary": summary, "diffPreview": result }) } else { summary }
+}
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1895,7 +1917,7 @@ fn handle_tool_call(
                     "planId": id,
                     "operationId": op_index,
                     "message": "Only the selected operation was repaired. The complete saved batch has been revalidated in memory; no workspace files were modified.",
-                    "preview": validation,
+                    "preview": compact_batch_preview(&validation, false),
                     "remainingOperations": plan.edits.len()
                 }));
             }
@@ -1963,6 +1985,10 @@ fn handle_tool_call(
                 let plan_bytes = serde_json::to_vec(arr).map(|bytes| bytes.len()).unwrap_or(usize::MAX);
                 if plan_bytes > MAX_BATCH_PLAN_BYTES { return err_text(format!("Batch plan exceeds the {}-byte storage limit", MAX_BATCH_PLAN_BYTES)); }
                 let preview = apply_transactional_batch(&items, mode != VerifyMode::None, true);
+                let compact_preview = compact_batch_preview(
+                    &preview,
+                    args.get("includeDiff").and_then(Value::as_bool).unwrap_or(false),
+                );
                 let id = format!("batch-plan-{:016x}", NEXT_BATCH_PLAN_ID.fetch_add(1, Ordering::Relaxed));
                 let plan = BatchRepairPlan { edits: arr.clone(), file_hashes: plan_hashes, verify_syntax: mode != VerifyMode::None, created_at: Instant::now() };
                 let mut plans = match batch_plan_store().lock() {
@@ -1975,7 +2001,7 @@ fn handle_tool_call(
                 return ok_json(&json!({
                     "planId": id,
                     "expiresInSecs": BATCH_REPAIR_TTL.as_secs(),
-                    "preview": preview,
+                    "preview": compact_preview,
                     "repairInstructions": "If validation fails, call storm_edit_batch with action='repair', this planId, zero-based operationId, and replacement newText. Then commit using action='commit' and planId."
                 }));
             }
