@@ -499,12 +499,14 @@ mod security_tests {
             code_challenge: Some(pkce_s256(verifier)),
         });
 
+        assert!(consume_pending_code(&mut codes, "one-time", Some("https://attacker.example/callback"), Some(verifier), 100).is_err());
+        assert!(codes.contains_key("one-time"), "redirect mismatch must not consume the code");
         assert!(consume_pending_code(&mut codes, "one-time", Some("https://client.example/callback"), None, 100).is_err());
         assert!(codes.contains_key("one-time"), "failed PKCE must not consume the code");
         assert!(consume_pending_code(&mut codes, "one-time", Some("https://client.example/callback"), Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjY"), 100).is_err());
         assert!(codes.contains_key("one-time"));
         assert_eq!(consume_pending_code(&mut codes, "one-time", Some("https://client.example/callback"), Some(verifier), 100).unwrap(), session);
-        assert!(consume_pending_code(&mut codes, "one-time", Some(verifier), 100).is_err());
+        assert!(consume_pending_code(&mut codes, "one-time", Some("https://client.example/callback"), Some(verifier), 100).is_err());
 
         codes.insert("expired".to_string(), PendingCode {
             session,
