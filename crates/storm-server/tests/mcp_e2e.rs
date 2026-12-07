@@ -133,6 +133,53 @@ fn e2e_initialize_tools_resources_prompts_and_error_handling() {
 }
 
 #[test]
+fn e2e_file_tools_cannot_read_or_mutate_vcs_metadata() {
+    let ws = make_temp_workspace("vcs_metadata");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::write(ws.join(".git/config"), "[core]\\nrepositoryformatversion = 0\\n").unwrap();
+    fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\\n").unwrap();
+    fs::write(ws.join(".gitignore"), "target/\\n").unwrap();
+
+    let responses = run_mcp_session(
+        &ws,
+        &[
+            tool_call_req(1, "storm_read_slice", json!({
+                "filePath": ".git/config", "startLine": 1, "lineCount": 5
+            })),
+            tool_call_req(2, "storm_create_file", json!({
+                "filePath": ".git/config", "content": "[alias]\\nst = !echo compromised\\n", "overwrite": true
+            })),
+            tool_call_req(3, "storm_delete_file", json!({
+                "filePath": ".git/HEAD"
+            })),
+            tool_call_req(4, "storm_read_slice", json!({
+                "filePath": ".gitignore", "startLine": 1, "lineCount": 5
+            })),
+        ],
+    );
+
+    assert_eq!(responses.len(), 4);
+    for response in &responses[..3] {
+        assert_eq!(
+            response["result"]["isError"].as_bool(),
+            Some(true),
+            "VCS metadata operation must be rejected: {response}"
+        );
+    }
+    assert!(responses[3]["result"].get("isError").is_none());
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/config")).unwrap(),
+        "[core]\\nrepositoryformatversion = 0\\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\\n"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn e2e_edit_tx_rolls_back_syntax_error_and_commits_valid_edit() {
     let ws = make_temp_workspace("edit_tx");
     let target = ws.join("src/math.rs");
