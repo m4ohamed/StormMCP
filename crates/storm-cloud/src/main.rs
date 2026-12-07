@@ -280,6 +280,8 @@ async fn oauth_callback(
         header::SET_COOKIE,
         HeaderValue::from_static("storm_oauth_state=; HttpOnly; Secure; SameSite=Lax; Path=/oauth/callback; Max-Age=0"),
     );
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     response
 }
 
@@ -485,7 +487,7 @@ mod security_tests {
 
         assert!(consume_pending_code(&mut codes, "one-time", None, 100).is_err());
         assert!(codes.contains_key("one-time"), "failed PKCE must not consume the code");
-        assert!(consume_pending_code(&mut codes, "one-time", Some("wrong-verifier-value-which-is-long-enough"), 100).is_err());
+        assert!(consume_pending_code(&mut codes, "one-time", Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjY"), 100).is_err());
         assert!(codes.contains_key("one-time"));
         assert_eq!(consume_pending_code(&mut codes, "one-time", Some(verifier), 100).unwrap(), session);
         assert!(consume_pending_code(&mut codes, "one-time", Some(verifier), 100).is_err());
