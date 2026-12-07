@@ -189,6 +189,7 @@ mod tests {
 
         assert_eq!(parse_allowed_origins("https://client.example, http://localhost:3000").unwrap().len(), 2);
         assert!(parse_allowed_origins("https://client.example/path").is_err());
+        assert!(parse_allowed_origins("http://client.example").is_err());
         assert!(parse_allowed_origins("https://user@client.example").is_err());
     }
 
