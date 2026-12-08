@@ -397,7 +397,16 @@ impl SessionManager {
         if target_branch != default_branch {
             run_git(&["checkout", "-B", &target_branch], &ws_dir).await?;
         }
-        let mut add_args: Vec<&str> = vec!["add", "--"];
+        let staged_before = run_git(&["diff", "--cached", "--name-only"], &ws_dir).await?;
+        for staged_path in staged_before.lines().filter(|path| !path.is_empty()) {
+            let covered = validated_paths.iter().any(|selected| {
+                staged_path == selected || (selected.ends_with('/') && staged_path.starts_with(selected))
+            });
+            if !covered {
+                return Err(format!("Refusing to commit pre-staged path '{}' outside the explicit paths selection", staged_path));
+            }
+        }
+        let mut add_args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
         add_args.extend(validated_paths.iter().map(String::as_str));
         run_git(&add_args, &ws_dir).await?;
         run_git(&["commit", "-m", message], &ws_dir).await?;
