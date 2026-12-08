@@ -694,6 +694,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skips_source_files_above_the_index_size_limit() {
+        let tmp = std::env::temp_dir().join(format!("storm_ws_size_limit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let source = tmp.join("large.rs");
+        let file = fs::File::create(&source).unwrap();
+        file.set_len(MAX_INDEXED_SOURCE_FILE_BYTES + 1).unwrap();
+
+        let index = WorkspaceIndex::new(tmp.clone());
+        assert!(!index.files.contains_key("large.rs"));
+        assert!(index.read_errors.iter().any(|error| error.contains("exceeds") || error.contains("limit")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn blocks_absolute_path_outside_workspace() {
         let tmp = std::env::temp_dir().join("storm_ws_security_test_v020");
         let _ = fs::create_dir_all(&tmp);
