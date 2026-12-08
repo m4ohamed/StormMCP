@@ -41,6 +41,9 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Resolve workspace dependencies
+        run: cargo generate-lockfile
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
@@ -82,6 +85,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "crates/storm-cloud -> target"
+
+      - name: Resolve storm-cloud dependencies
+        run: cargo generate-lockfile --manifest-path crates/storm-cloud/Cargo.toml
 
       - name: Check storm-cloud formatting
         run: cargo fmt --manifest-path crates/storm-cloud/Cargo.toml -- --check
