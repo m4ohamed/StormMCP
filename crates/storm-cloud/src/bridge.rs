@@ -98,7 +98,7 @@ impl SessionManager {
                         "branch": { "type": "string", "description": "Target branch to push (defaults to opened branch)" },
                         "paths": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "type": "string" }, "description": "Explicit workspace-relative files/directories to stage; no implicit git add -A." }
                     },
-                    "required": ["message", "paths"]
+                    "required": ["message"]
                 }
             }),
             json!({
@@ -368,57 +368,59 @@ impl SessionManager {
         .await?;
 
         let status = run_git(&["status", "--porcelain"], &ws_dir).await?;
-        if status.trim().is_empty() {
-            return Ok(json!({
-                "pushed": false,
-                "message": "Working tree clean; nothing to commit."
-            }));
-        }
+        let has_working_changes = !status.trim().is_empty();
 
-        let paths = args.get("paths").and_then(Value::as_array)
-            .ok_or("Missing required argument: paths (explicit paths are required; implicit staging is disabled)")?;
-        if paths.is_empty() {
-            return Err("At least one explicit path is required".to_string());
-        }
-        let mut validated_paths = Vec::with_capacity(paths.len());
-        for value in paths {
-            let path = value.as_str().map(str::trim)
-                .filter(|path| !path.is_empty())
-                .ok_or("Every paths entry must be a non-empty string")?;
-            let candidate = Path::new(path);
-            if candidate.is_absolute()
-                || candidate.components().any(|component| matches!(component, std::path::Component::ParentDir))
-                || candidate.components().any(|component| matches!(component, std::path::Component::Normal(name) if name == ".git"))
-            {
-                return Err(format!("Refusing unsafe repository path '{}'", path));
-            }
-            validated_paths.push(path.to_string());
-        }
         if target_branch != default_branch {
             run_git(&["checkout", "-B", &target_branch], &ws_dir).await?;
         }
-        let staged_before = run_git(&["diff", "--cached", "--name-only"], &ws_dir).await?;
-        for staged_path in staged_before.lines().filter(|path| !path.is_empty()) {
-            let covered = validated_paths.iter().any(|selected| {
-                staged_path == selected || staged_path.strip_prefix(selected).is_some_and(|suffix| suffix.starts_with('/'))
-            });
-            if !covered {
-                return Err(format!("Refusing to commit pre-staged path '{}' outside the explicit paths selection", staged_path));
-            }
-        }
-        let mut add_args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
-        add_args.extend(validated_paths.iter().map(String::as_str));
-        run_git(&add_args, &ws_dir).await?;
-        run_git(&["commit", "-m", message], &ws_dir).await?;
 
+        if has_working_changes {
+            let paths = args.get("paths").and_then(Value::as_array)
+                .ok_or("Missing required argument: paths (explicit paths are required; implicit staging is disabled)")?;
+            if paths.is_empty() || paths.len() > 100 {
+                return Err("paths must contain between 1 and 100 explicit entries".to_string());
+            }
+            let mut validated_paths = Vec::with_capacity(paths.len());
+            for value in paths {
+                let path = value.as_str().map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .ok_or("Every paths entry must be a non-empty string")?;
+                let candidate = Path::new(path);
+                if candidate.is_absolute()
+                    || path.contains(':')
+                    || candidate.components().any(|component| matches!(component, std::path::Component::ParentDir))
+                    || candidate.components().any(|component| matches!(component, std::path::Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git")))
+                {
+                    return Err(format!("Refusing unsafe repository path '{}'", path));
+                }
+                validated_paths.push(path.to_string());
+            }
+
+            let staged_before = run_git(&["diff", "--cached", "--name-only", "-z"], &ws_dir).await?;
+            for staged_path in staged_before.split('\0').filter(|path| !path.is_empty()) {
+                let covered = validated_paths.iter().any(|selected| {
+                    staged_path == selected || staged_path.strip_prefix(selected).is_some_and(|suffix| suffix.starts_with('/'))
+                });
+                if !covered {
+                    return Err(format!("Refusing to commit pre-staged path '{}' outside the explicit paths selection", staged_path));
+                }
+            }
+            let mut add_args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
+            add_args.extend(validated_paths.iter().map(String::as_str));
+            run_git(&add_args, &ws_dir).await?;
+            run_git(&["commit", "-m", message], &ws_dir).await?;
+        }
+
+        // Push is attempted even for a clean tree so a previous push failure can be retried
+        // without creating another commit.
+        let sha = run_git(&["rev-parse", "HEAD"], &ws_dir).await?;
         let push_url = format!("https://github.com/{}/{}.git", owner, repo);
         let refspec = format!("HEAD:refs/heads/{}", target_branch);
         run_git_with_token(&["push", &push_url, &refspec], &ws_dir, &scoped.token).await?;
 
-        let sha = run_git(&["rev-parse", "HEAD"], &ws_dir).await?;
-
         Ok(json!({
             "pushed": true,
+            "committed": has_working_changes,
             "owner": owner,
             "repo": repo,
             "branch": target_branch,
