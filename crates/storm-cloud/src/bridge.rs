@@ -558,7 +558,8 @@ impl SessionManager {
 
         if invalidate_workspace {
             let mut guard = self.sessions.lock().await;
-            if guard.get(&session.github_user_id)
+            if guard
+                .get(&session.github_user_id)
                 .is_some_and(|current| Arc::ptr_eq(current, &workspace))
             {
                 guard.remove(&session.github_user_id);
