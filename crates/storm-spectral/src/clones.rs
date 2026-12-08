@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Hard ceiling on pairwise cosine comparisons to bound worst-case CPU work.
-const MAX_CLONE_COMPARISONS: usize = 5_000_000;
+const MAX_CLONE_COMPARISONS: usize = 250_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticClonePair {
@@ -142,4 +142,22 @@ fn tokenize_code(src: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_pairwise_work_at_the_comparison_budget() {
+        let documents: Vec<(String, String)> = (0..710)
+            .map(|index| (format!("file_{index}.rs"), "fn shared_symbol() {}".to_string()))
+            .collect();
+        let report = detect_jl_semantic_clones(&documents, 16, 2.0, 10);
+
+        assert_eq!(report.comparisons_evaluated, MAX_CLONE_COMPARISONS);
+        assert!(report.truncated);
+        assert!(report.clone_pairs.is_empty());
+    }
 }
