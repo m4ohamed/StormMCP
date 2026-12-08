@@ -87,7 +87,7 @@ jobs:
         run: cargo generate-lockfile --manifest-path crates/storm-cloud/Cargo.toml
 
       - name: Check modified Cloud bridge formatting
-        run: rustfmt --check crates/storm-cloud/src/bridge.rs
+        run: rustfmt --edition 2021 --check crates/storm-cloud/src/bridge.rs
 
       - name: Run storm-cloud tests
         run: cargo test --manifest-path crates/storm-cloud/Cargo.toml --locked --verbose
