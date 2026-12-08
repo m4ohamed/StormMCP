@@ -802,14 +802,16 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod rpc_response_tests {
     use super::*;
 
     #[test]
     fn accepts_only_the_matching_numeric_request_id() {
-        assert!(validate_rpc_response_id(&json!({ "jsonrpc": "2.0", "id": 7, "result": {} }), 7).is_ok());
+        assert!(
+            validate_rpc_response_id(&json!({ "jsonrpc": "2.0", "id": 7, "result": {} }), 7)
+                .is_ok()
+        );
     }
 
     #[tokio::test]
