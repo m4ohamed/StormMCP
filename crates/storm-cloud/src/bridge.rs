@@ -812,6 +812,24 @@ mod rpc_response_tests {
         assert!(validate_rpc_response_id(&json!({ "jsonrpc": "2.0", "id": 7, "result": {} }), 7).is_ok());
     }
 
+    #[tokio::test]
+    async fn reads_bounded_json_rpc_lines() {
+        let (mut writer, reader) = tokio::io::duplex(32);
+        writer.write_all(b"{\\"id\\":1}\\n").await.unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader);
+        assert_eq!(read_bounded_line(&mut reader, 32).await.unwrap().as_deref(), Some("{\\"id\\":1}\\n"));
+    }
+
+    #[tokio::test]
+    async fn rejects_json_rpc_lines_over_the_configured_limit() {
+        let (mut writer, reader) = tokio::io::duplex(32);
+        writer.write_all(b"12345\\n").await.unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader);
+        assert!(read_bounded_line(&mut reader, 4).await.is_err());
+    }
+
     #[test]
     fn rejects_mismatched_or_missing_request_ids() {
         assert!(validate_rpc_response_id(&json!({ "id": 8, "result": {} }), 7).is_err());
