@@ -535,7 +535,7 @@ impl SessionManager {
                     } else if let Some(err) = resp.get("error") {
                         (Err(format!("storm-mcp error: {}", err)), false)
                     } else {
-                        (Err("Invalid response from storm-mcp".to_string()), false)
+                        (Err("Invalid response from storm-mcp".to_string()), true)
                     }
                 }
                 Err(error) => {
