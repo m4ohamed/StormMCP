@@ -815,16 +815,16 @@ mod rpc_response_tests {
     #[tokio::test]
     async fn reads_bounded_json_rpc_lines() {
         let (mut writer, reader) = tokio::io::duplex(32);
-        writer.write_all(b"ok\\n").await.unwrap();
+        writer.write_all(b"ok\n").await.unwrap();
         drop(writer);
         let mut reader = BufReader::new(reader);
-        assert_eq!(read_bounded_line(&mut reader, 32).await.unwrap().as_deref(), Some("ok\\n"));
+        assert_eq!(read_bounded_line(&mut reader, 32).await.unwrap().as_deref(), Some("ok\n"));
     }
 
     #[tokio::test]
     async fn rejects_json_rpc_lines_over_the_configured_limit() {
         let (mut writer, reader) = tokio::io::duplex(32);
-        writer.write_all(b"12345\\n").await.unwrap();
+        writer.write_all(b"12345\n").await.unwrap();
         drop(writer);
         let mut reader = BufReader::new(reader);
         assert!(read_bounded_line(&mut reader, 4).await.is_err());
