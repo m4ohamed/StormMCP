@@ -28,6 +28,9 @@ pub struct SessionManager {
     config: Arc<CloudConfig>,
     http: reqwest::Client,
     sessions: Arc<Mutex<HashMap<u64, Arc<Mutex<UserWorkspace>>>>>,
+    // Serialize workspace creation/eviction so the global session cap and per-user
+    // workspace directory remain consistent across concurrent repo_open calls.
+    workspace_lifecycle: Arc<Mutex<()>>,
     cached_core_tools: Arc<Mutex<Option<Vec<Value>>>>,
 }
 
@@ -37,6 +40,7 @@ impl SessionManager {
             config,
             http,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            workspace_lifecycle: Arc::new(Mutex::new(())),
             cached_core_tools: Arc::new(Mutex::new(None)),
         }
     }
@@ -187,6 +191,9 @@ impl SessionManager {
     }
 
     async fn handle_repo_open(&self, session: &UserSession, args: &Value) -> Result<Value, String> {
+        // Keep the full lifecycle (replacement, capacity check, clone, spawn, insert)
+        // atomic with respect to other opens. Do not hold the sessions-map lock over I/O.
+        let _lifecycle = self.workspace_lifecycle.lock().await;
         let owner = args
             .get("owner")
             .and_then(|v| v.as_str())
@@ -404,25 +411,16 @@ impl SessionManager {
                 {
                     return Err(format!("Refusing unsafe repository path '{}'", path));
                 }
-                let normalized = path.trim_start_matches("./").trim_end_matches('/');
-                validated_paths.push(if normalized.is_empty() {
-                    ".".to_string()
-                } else {
-                    path.to_string()
-                });
+                let normalized = normalize_selected_path(path)?;
+                validated_paths.push(normalized);
             }
 
             let staged_before =
                 run_git(&["diff", "--cached", "--name-only", "-z"], &ws_dir).await?;
             for staged_path in staged_before.split('\0').filter(|path| !path.is_empty()) {
-                let covered = validated_paths.iter().any(|selected| {
-                    let selected = selected.trim_start_matches("./").trim_end_matches('/');
-                    selected == "."
-                        || staged_path == selected
-                        || staged_path
-                            .strip_prefix(selected)
-                            .is_some_and(|suffix| suffix.starts_with('/'))
-                });
+                let covered = validated_paths
+                    .iter()
+                    .any(|selected| selected_path_covers(selected, staged_path));
                 if !covered {
                     return Err(format!("Refusing to commit pre-staged path '{}' outside the explicit paths selection", staged_path));
                 }
@@ -810,6 +808,25 @@ pub fn validate_git_ref(branch: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_selected_path(path: &str) -> Result<String, String> {
+    let normalized = path.trim_start_matches("./").trim_end_matches('/');
+    if normalized.is_empty() {
+        return Ok(".".to_string());
+    }
+    if normalized.contains('\\\\') {
+        return Err(format!("Refusing repository path with a backslash: '{}'", path));
+    }
+    Ok(normalized.to_string())
+}
+
+fn selected_path_covers(selected: &str, staged_path: &str) -> bool {
+    selected == "."
+        || staged_path == selected
+        || staged_path
+            .strip_prefix(selected)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
 pub fn isolated_workspace_dir(base: &Path, user_id: u64, owner: &str, repo: &str) -> PathBuf {
     base.join(format!("u_{}", user_id))
         .join(format!("{}__{}", owner, repo))
@@ -844,6 +861,17 @@ mod tests {
         let u1 = isolated_workspace_dir(base, 101, "alice", "app");
         let u2 = isolated_workspace_dir(base, 202, "alice", "app");
         assert_ne!(u1, u2);
+    }
+
+    #[test]
+    fn selected_push_paths_are_normalized_before_coverage_checks() {
+        let selected = normalize_selected_path("./src/").unwrap();
+        assert_eq!(selected, "src");
+        assert!(selected_path_covers(&selected, "src/main.rs"));
+        assert!(selected_path_covers(&selected, "src"));
+        assert!(!selected_path_covers(&selected, "src2/main.rs"));
+        assert_eq!(normalize_selected_path("./").unwrap(), ".");
+        assert!(normalize_selected_path("src\\\\main.rs").is_err());
     }
 
     #[test]
