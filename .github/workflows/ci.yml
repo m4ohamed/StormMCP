@@ -41,14 +41,17 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Resolve workspace dependencies
+        run: cargo generate-lockfile
+
       - name: Run workspace unit tests
-        run: cargo test --workspace --verbose
+        run: cargo test --workspace --locked --verbose
 
       - name: Run Clippy static analysis
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build release binary
-        run: cargo build --release --bin storm-mcp
+        run: cargo build --release --locked --bin storm-mcp
 
       - name: Stage release binary
         shell: bash
@@ -80,18 +83,43 @@ jobs:
         with:
           workspaces: "crates/storm-cloud -> target"
 
+      - name: Resolve storm-cloud dependencies
+        run: cargo generate-lockfile --manifest-path crates/storm-cloud/Cargo.toml
+
+      - name: Check modified Cloud bridge formatting
+        run: rustfmt --edition 2021 --check crates/storm-cloud/src/bridge.rs
+
       - name: Run storm-cloud tests
-        run: cargo test --manifest-path crates/storm-cloud/Cargo.toml --verbose
+        run: cargo test --manifest-path crates/storm-cloud/Cargo.toml --locked --verbose
 
       - name: Run storm-cloud Clippy
-        run: cargo clippy --manifest-path crates/storm-cloud/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path crates/storm-cloud/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Build storm-cloud release binary
-        run: cargo build --release --manifest-path crates/storm-cloud/Cargo.toml
+        run: cargo build --release --locked --manifest-path crates/storm-cloud/Cargo.toml
+
+  npm-package-check:
+    name: Validate npm package (no publish)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check npm launcher syntax
+        run: node --check npm/bin/storm-mcp.js
+
+      - name: Validate package contents without publishing
+        working-directory: npm
+        run: npm pack --dry-run
 
   release:
     name: Publish GitHub Release
-    needs: [test-and-build, storm-cloud]
+    needs: [test-and-build, storm-cloud, npm-package-check]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:

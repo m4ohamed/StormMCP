@@ -45,7 +45,7 @@ Measured on the `StormMCP` workspace itself (**10 indexed source files, 3,886 LO
 | `storm_pack_context` | **0.259 ms** | 0.279 ms | Personalized PageRank + Knapsack bounded by `budgetTokens` |
 | `storm_spectral_audit` | **0.217 ms** | 0.231 ms | Fiedler Laplacian ($\lambda_2$), PageRank, HITS, Shannon Entropy |
 | `storm_katz_risk` | **0.169 ms** | 0.176 ms | Convergent Neumann-series Katz blast-radius scores |
-| `storm_semantic_clones` | **2.390 ms** | 2.438 ms | 64-D Johnson-Lindenstrauss random projection cosine similarity |
+| `storm_semantic_clones` | **2.390 ms** | 2.438 ms | 64-D Johnson-Lindenstrauss cosine similarity; capped at 250,000 candidate pairs (`truncated` reports partial scans) |
 | `storm_edit_tx` (rollback) | **0.038 ms** | 0.086 ms | Rejects syntax-breaking edit in memory; 0 bytes touched |
 | `storm_edit_tx` (commit) | **0.066 ms** | 0.092 ms | Atomic `temp + fsync + rename` commit on temp Rust file |
 

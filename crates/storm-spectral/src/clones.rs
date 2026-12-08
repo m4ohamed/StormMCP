@@ -2,6 +2,9 @@ use crate::math::{dot, fnv1a_64, l2_norm, normalize_l2, round4, splitmix64};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Hard ceiling on pairwise cosine comparisons to bound worst-case CPU work.
+const MAX_CLONE_COMPARISONS: usize = 250_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticClonePair {
     pub file_a: String,
@@ -15,6 +18,8 @@ pub struct SemanticCloneReport {
     pub files_analyzed: usize,
     pub threshold: f64,
     pub clone_pairs: Vec<SemanticClonePair>,
+    pub comparisons_evaluated: usize,
+    pub truncated: bool,
 }
 
 pub fn detect_jl_semantic_clones(
@@ -31,6 +36,8 @@ pub fn detect_jl_semantic_clones(
             files_analyzed: n,
             threshold,
             clone_pairs: Vec::new(),
+            comparisons_evaluated: 0,
+            truncated: false,
         };
     }
 
@@ -76,11 +83,18 @@ pub fn detect_jl_semantic_clones(
     let non_zero: Vec<bool> = sketches.iter().map(|s| l2_norm(s) >= 1e-9).collect();
 
     let mut pairs = Vec::new();
-    for i in 0..n {
+    let mut comparisons_evaluated = 0usize;
+    let mut truncated = false;
+    'outer: for i in 0..n {
         if !non_zero[i] {
             continue;
         }
         for j in (i + 1)..n {
+            if comparisons_evaluated >= MAX_CLONE_COMPARISONS {
+                truncated = true;
+                break 'outer;
+            }
+            comparisons_evaluated += 1;
             if !non_zero[j] {
                 continue;
             }
@@ -107,6 +121,8 @@ pub fn detect_jl_semantic_clones(
         files_analyzed: n,
         threshold,
         clone_pairs: pairs,
+        comparisons_evaluated,
+        truncated,
     }
 }
 
@@ -126,4 +142,22 @@ fn tokenize_code(src: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_pairwise_work_at_the_comparison_budget() {
+        let documents: Vec<(String, String)> = (0..710)
+            .map(|index| (format!("file_{index}.rs"), "fn shared_symbol() {}".to_string()))
+            .collect();
+        let report = detect_jl_semantic_clones(&documents, 16, 2.0, 10);
+
+        assert_eq!(report.comparisons_evaluated, MAX_CLONE_COMPARISONS);
+        assert!(report.truncated);
+        assert!(report.clone_pairs.is_empty());
+    }
 }

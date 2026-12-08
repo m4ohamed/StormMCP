@@ -364,7 +364,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_semantic_clones",
                 "annotations": ro_local,
-                "description": "Detects hidden semantic code clones using Johnson-Lindenstrauss 64-D Rademacher Random Projections, TF-IDF weighting, and a Gram cosine similarity matrix.",
+                "description": "Detects hidden semantic code clones using Johnson-Lindenstrauss 64-D Rademacher Random Projections and TF-IDF cosine similarity. Pairwise work is capped at 250,000 comparisons; the report exposes comparisons_evaluated and truncated so callers can detect partial analysis.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

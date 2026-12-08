@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
@@ -27,7 +27,10 @@ pub struct UserWorkspace {
 pub struct SessionManager {
     config: Arc<CloudConfig>,
     http: reqwest::Client,
-    sessions: Arc<Mutex<HashMap<u64, UserWorkspace>>>,
+    sessions: Arc<Mutex<HashMap<u64, Arc<Mutex<UserWorkspace>>>>>,
+    // Serialize workspace creation/eviction so the global session cap and per-user
+    // workspace directory remain consistent across concurrent repo_open calls.
+    workspace_lifecycle: Arc<Mutex<()>>,
     cached_core_tools: Arc<Mutex<Option<Vec<Value>>>>,
 }
 
@@ -37,6 +40,7 @@ impl SessionManager {
             config,
             http,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            workspace_lifecycle: Arc::new(Mutex::new(())),
             cached_core_tools: Arc::new(Mutex::new(None)),
         }
     }
@@ -47,16 +51,29 @@ impl SessionManager {
             let ttl = Duration::from_secs(mgr.config.session_ttl_secs);
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                let mut guard = mgr.sessions.lock().await;
-                let expired_users: Vec<u64> = guard
-                    .iter()
-                    .filter(|(_, ws)| ws.last_used.elapsed() > ttl)
-                    .map(|(uid, _)| *uid)
-                    .collect();
-                for uid in expired_users {
-                    if let Some(mut ws) = guard.remove(&uid) {
-                        let _ = ws.child.kill().await;
-                        let _ = std::fs::remove_dir_all(&ws.dir);
+                let snapshot: Vec<(u64, Arc<Mutex<UserWorkspace>>)> = {
+                    let guard = mgr.sessions.lock().await;
+                    guard.iter().map(|(uid, ws)| (*uid, ws.clone())).collect()
+                };
+                for (uid, workspace) in snapshot {
+                    let expired = {
+                        let mut ws = workspace.lock().await;
+                        if ws.last_used.elapsed() > ttl {
+                            let _ = ws.child.kill().await;
+                            let _ = std::fs::remove_dir_all(&ws.dir);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if expired {
+                        let mut guard = mgr.sessions.lock().await;
+                        if guard
+                            .get(&uid)
+                            .is_some_and(|current| Arc::ptr_eq(current, &workspace))
+                        {
+                            guard.remove(&uid);
+                        }
                     }
                 }
             }
@@ -80,12 +97,13 @@ impl SessionManager {
             }),
             json!({
                 "name": "storm_repo_push",
-                "description": "Stage, commit, and git push your current StormMCP workspace edits directly to GitHub (no file-size limit).",
+                "description": "Stage only explicitly selected workspace-relative paths, commit, and push them to GitHub.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "message": { "type": "string", "description": "Git commit message" },
-                        "branch": { "type": "string", "description": "Target branch to push (defaults to opened branch)" }
+                        "branch": { "type": "string", "description": "Target branch to push (defaults to opened branch)" },
+                        "paths": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "type": "string" }, "description": "Explicit workspace-relative files/directories to stage when the tree is dirty; omit to retry a previous failed push on a clean tree." }
                     },
                     "required": ["message"]
                 }
@@ -148,12 +166,7 @@ impl SessionManager {
         Ok(tools)
     }
 
-    pub async fn call_tool(
-        &self,
-        session: &UserSession,
-        tool_name: &str,
-        args: &Value,
-    ) -> Value {
+    pub async fn call_tool(&self, session: &UserSession, tool_name: &str, args: &Value) -> Value {
         match tool_name {
             "storm_repo_open" => match self.handle_repo_open(session, args).await {
                 Ok(v) => ok_tool_json(&v),
@@ -178,6 +191,9 @@ impl SessionManager {
     }
 
     async fn handle_repo_open(&self, session: &UserSession, args: &Value) -> Result<Value, String> {
+        // Keep the full lifecycle (replacement, capacity check, clone, spawn, insert)
+        // atomic with respect to other opens. Do not hold the sessions-map lock over I/O.
+        let _lifecycle = self.workspace_lifecycle.lock().await;
         let owner = args
             .get("owner")
             .and_then(|v| v.as_str())
@@ -207,20 +223,50 @@ impl SessionManager {
             .unwrap_or_else(|| scoped.default_branch.clone());
         validate_git_ref(&branch)?;
 
-        let ws_dir = isolated_workspace_dir(&self.config.workspace_base_dir, session.github_user_id, owner, repo);
+        let ws_dir = isolated_workspace_dir(
+            &self.config.workspace_base_dir,
+            session.github_user_id,
+            owner,
+            repo,
+        );
 
-        // Close any previous workspace for this user and enforce MAX_ACTIVE_SESSIONS.
-        {
-            let mut guard = self.sessions.lock().await;
-            if let Some(mut old) = guard.remove(&session.github_user_id) {
-                let _ = old.child.kill().await;
+        // Remove the previous workspace under the map lock, then perform async cleanup
+        // after releasing it so unrelated users are never blocked by process shutdown.
+        let previous = self.sessions.lock().await.remove(&session.github_user_id);
+        if let Some(previous) = previous {
+            let mut ws = previous.lock().await;
+            let _ = ws.child.kill().await;
+            let _ = std::fs::remove_dir_all(&ws.dir);
+        }
+
+        // Enforce the active-session cap without holding the global map lock while awaiting.
+        let snapshot: Vec<(u64, Arc<Mutex<UserWorkspace>>)> = {
+            let guard = self.sessions.lock().await;
+            guard.iter().map(|(uid, ws)| (*uid, ws.clone())).collect()
+        };
+        let mut oldest: Option<(u64, Instant, Arc<Mutex<UserWorkspace>>)> = None;
+        for (uid, workspace) in snapshot {
+            let last_used = workspace.lock().await.last_used;
+            if oldest
+                .as_ref()
+                .map_or(true, |(_, seen, _)| last_used < *seen)
+            {
+                oldest = Some((uid, last_used, workspace));
             }
-            if guard.len() >= self.config.max_active_sessions {
-                if let Some((&oldest_uid, _)) = guard.iter().min_by_key(|(_, w)| w.last_used) {
-                    if let Some(mut evicted) = guard.remove(&oldest_uid) {
-                        let _ = evicted.child.kill().await;
-                        let _ = std::fs::remove_dir_all(&evicted.dir);
-                    }
+        }
+        if self.sessions.lock().await.len() >= self.config.max_active_sessions {
+            if let Some((oldest_uid, _, oldest_workspace)) = oldest {
+                {
+                    let mut guard = oldest_workspace.lock().await;
+                    let _ = guard.child.kill().await;
+                    let _ = std::fs::remove_dir_all(&guard.dir);
+                }
+                let mut guard = self.sessions.lock().await;
+                if guard
+                    .get(&oldest_uid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &oldest_workspace))
+                {
+                    guard.remove(&oldest_uid);
                 }
             }
         }
@@ -236,13 +282,7 @@ impl SessionManager {
         let clean_url = format!("https://github.com/{}/{}.git", owner, repo);
         if let Err(error) = run_git_with_token(
             &[
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                &branch,
-                &clean_url,
-                ".",
+                "clone", "--depth", "1", "--branch", &branch, &clean_url, ".",
             ],
             &ws_dir,
             &scoped.token,
@@ -285,7 +325,10 @@ impl SessionManager {
             next_req_id: 2,
             last_used: Instant::now(),
         };
-        self.sessions.lock().await.insert(session.github_user_id, ws);
+        self.sessions
+            .lock()
+            .await
+            .insert(session.github_user_id, Arc::new(Mutex::new(ws)));
 
         Ok(json!({
             "opened": true,
@@ -305,19 +348,21 @@ impl SessionManager {
             .filter(|s| !s.is_empty())
             .ok_or("Missing required argument: message")?;
 
-        let (owner, repo, default_branch, ws_dir) = {
-            let mut guard = self.sessions.lock().await;
-            let ws = guard
-                .get_mut(&session.github_user_id)
-                .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
-            ws.last_used = Instant::now();
-            (
-                ws.owner.clone(),
-                ws.repo.clone(),
-                ws.branch.clone(),
-                ws.dir.clone(),
-            )
-        };
+        let workspace = self
+            .sessions
+            .lock()
+            .await
+            .get(&session.github_user_id)
+            .cloned()
+            .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
+        let mut ws_guard = workspace.lock().await;
+        ws_guard.last_used = Instant::now();
+        let (owner, repo, default_branch, ws_dir) = (
+            ws_guard.owner.clone(),
+            ws_guard.repo.clone(),
+            ws_guard.branch.clone(),
+            ws_guard.dir.clone(),
+        );
 
         let target_branch = args
             .get("branch")
@@ -339,29 +384,63 @@ impl SessionManager {
         .await?;
 
         let status = run_git(&["status", "--porcelain"], &ws_dir).await?;
-        if status.trim().is_empty() {
-            return Ok(json!({
-                "pushed": false,
-                "message": "Working tree clean; nothing to commit."
-            }));
-        }
+        let has_working_changes = !status.trim().is_empty();
 
         if target_branch != default_branch {
             run_git(&["checkout", "-B", &target_branch], &ws_dir).await?;
         }
-        run_git(&["add", "-A"], &ws_dir).await?;
-        run_git(&["commit", "-m", message], &ws_dir).await?;
 
+        if has_working_changes {
+            let paths = args.get("paths").and_then(Value::as_array)
+                .ok_or("Missing required argument: paths (explicit paths are required; implicit staging is disabled)")?;
+            if paths.is_empty() || paths.len() > 100 {
+                return Err("paths must contain between 1 and 100 explicit entries".to_string());
+            }
+            let mut validated_paths = Vec::with_capacity(paths.len());
+            for value in paths {
+                let path = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .ok_or("Every paths entry must be a non-empty string")?;
+                let candidate = Path::new(path);
+                if candidate.is_absolute()
+                    || path.contains(':')
+                    || candidate.components().any(|component| matches!(component, std::path::Component::ParentDir))
+                    || candidate.components().any(|component| matches!(component, std::path::Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git")))
+                {
+                    return Err(format!("Refusing unsafe repository path '{}'", path));
+                }
+                let normalized = normalize_selected_path(path)?;
+                validated_paths.push(normalized);
+            }
+
+            let staged_before =
+                run_git(&["diff", "--cached", "--name-only", "-z"], &ws_dir).await?;
+            for staged_path in staged_before.split('\0').filter(|path| !path.is_empty()) {
+                let covered = validated_paths
+                    .iter()
+                    .any(|selected| selected_path_covers(selected, staged_path));
+                if !covered {
+                    return Err(format!("Refusing to commit pre-staged path '{}' outside the explicit paths selection", staged_path));
+                }
+            }
+            let mut add_args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
+            add_args.extend(validated_paths.iter().map(String::as_str));
+            run_git(&add_args, &ws_dir).await?;
+            run_git(&["commit", "-m", message], &ws_dir).await?;
+        }
+
+        // Push is attempted even for a clean tree so a previous push failure can be retried
+        // without creating another commit.
+        let sha = run_git(&["rev-parse", "HEAD"], &ws_dir).await?;
         let push_url = format!("https://github.com/{}/{}.git", owner, repo);
         let refspec = format!("HEAD:refs/heads/{}", target_branch);
         run_git_with_token(&["push", &push_url, &refspec], &ws_dir, &scoped.token).await?;
 
-        let sha = run_git(&["rev-parse", "HEAD"], &ws_dir)
-            .await
-            .unwrap_or_default();
-
         Ok(json!({
             "pushed": true,
+            "committed": has_working_changes,
             "owner": owner,
             "repo": repo,
             "branch": target_branch,
@@ -389,11 +468,15 @@ impl SessionManager {
             .ok_or("Missing required argument: head")?;
         validate_git_ref(head)?;
 
+        let workspace = self
+            .sessions
+            .lock()
+            .await
+            .get(&session.github_user_id)
+            .cloned()
+            .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
         let (owner, repo, default_branch) = {
-            let mut guard = self.sessions.lock().await;
-            let ws = guard
-                .get_mut(&session.github_user_id)
-                .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
+            let mut ws = workspace.lock().await;
             ws.last_used = Instant::now();
             (ws.owner.clone(), ws.repo.clone(), ws.branch.clone())
         };
@@ -418,7 +501,10 @@ impl SessionManager {
 
         let pr_resp: Value = self
             .http
-            .post(format!("https://api.github.com/repos/{}/{}/pulls", owner, repo))
+            .post(format!(
+                "https://api.github.com/repos/{}/{}/pulls",
+                owner, repo
+            ))
             .header("Authorization", format!("Bearer {}", scoped.token))
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "StormMCP-Cloud")
@@ -450,33 +536,66 @@ impl SessionManager {
         tool_name: &str,
         args: &Value,
     ) -> Result<Value, String> {
-        let mut guard = self.sessions.lock().await;
-        let ws = guard
-            .get_mut(&session.github_user_id)
+        let workspace = self
+            .sessions
+            .lock()
+            .await
+            .get(&session.github_user_id)
+            .cloned()
             .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
-        ws.last_used = Instant::now();
-        let req_id = ws.next_req_id;
-        ws.next_req_id += 1;
 
-        let resp = rpc_call(
-            &mut ws.stdin,
-            &mut ws.stdout,
-            req_id,
-            "tools/call",
-            json!({
-                "name": tool_name,
-                "arguments": args
-            }),
-        )
-        .await?;
+        let (result, invalidate_workspace) = {
+            let mut ws = workspace.lock().await;
+            let UserWorkspace {
+                stdin,
+                stdout,
+                child,
+                next_req_id,
+                last_used,
+                ..
+            } = &mut *ws;
+            *last_used = Instant::now();
+            let req_id = *next_req_id;
+            *next_req_id = (*next_req_id)
+                .checked_add(1)
+                .ok_or_else(|| "JSON-RPC request id space exhausted".to_string())?;
 
-        if let Some(res) = resp.get("result") {
-            Ok(res.clone())
-        } else if let Some(err) = resp.get("error") {
-            Err(format!("storm-mcp error: {}", err))
-        } else {
-            Err("Invalid response from storm-mcp".to_string())
+            match rpc_call(
+                stdin,
+                stdout,
+                req_id,
+                "tools/call",
+                json!({ "name": tool_name, "arguments": args }),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    if let Some(res) = resp.get("result") {
+                        (Ok(res.clone()), false)
+                    } else if let Some(err) = resp.get("error") {
+                        (Err(format!("storm-mcp error: {}", err)), false)
+                    } else {
+                        (Err("Invalid response from storm-mcp".to_string()), true)
+                    }
+                }
+                Err(error) => {
+                    // A timed-out or desynchronized stdio stream cannot safely be reused.
+                    let _ = child.kill().await;
+                    (Err(error), true)
+                }
+            }
+        };
+
+        if invalidate_workspace {
+            let mut guard = self.sessions.lock().await;
+            if guard
+                .get(&session.github_user_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &workspace))
+            {
+                guard.remove(&session.github_user_id);
+            }
         }
+        result
     }
 }
 
@@ -485,6 +604,7 @@ async fn spawn_storm_mcp(
     cwd: &Path,
 ) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), String> {
     let mut child = Command::new(bin)
+        .kill_on_drop(true)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -502,6 +622,56 @@ async fn spawn_storm_mcp(
     Ok((child, stdin, BufReader::new(stdout)))
 }
 
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, String>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut bytes = Vec::with_capacity(1024);
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("Failed reading from storm-mcp: {}", e))?;
+        if available.is_empty() {
+            return if bytes.is_empty() {
+                Ok(None)
+            } else {
+                Err("storm-mcp closed stdout before completing a JSON-RPC line".to_string())
+            };
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take_len = newline.map_or(available.len(), |position| position + 1);
+        if bytes.len().saturating_add(take_len) > max_bytes {
+            return Err(format!(
+                "storm-mcp response exceeded the {} byte protocol line limit",
+                max_bytes
+            ));
+        }
+        bytes.extend_from_slice(&available[..take_len]);
+        reader.consume(take_len);
+        if newline.is_some() {
+            break;
+        }
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("storm-mcp response was not valid UTF-8: {}", e))
+}
+
+fn validate_rpc_response_id(response: &Value, expected_id: u64) -> Result<(), String> {
+    if response.get("id") == Some(&json!(expected_id)) {
+        return Ok(());
+    }
+    Err(format!(
+        "JSON-RPC response id mismatch: expected {}, received {}",
+        expected_id,
+        response
+            .get("id")
+            .map(Value::to_string)
+            .unwrap_or_else(|| "<missing>".to_string())
+    ))
+}
+
 async fn rpc_call(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
@@ -517,31 +687,37 @@ async fn rpc_call(
     });
     let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     line.push('\n');
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing to storm-mcp: {}", e))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing storm-mcp stdin: {}", e))?;
-
-    let mut resp_line = String::new();
-    let n = stdout
-        .read_line(&mut resp_line)
-        .await
-        .map_err(|e| format!("Failed reading from storm-mcp: {}", e))?;
-    if n == 0 {
-        return Err("storm-mcp process exited unexpectedly".to_string());
+    if line.len() > 8 * 1024 * 1024 {
+        return Err("StormMCP request exceeded the 8 MiB protocol line limit".to_string());
     }
-    serde_json::from_str(&resp_line).map_err(|e| format!("Invalid JSON from storm-mcp: {}", e))
+    tokio::time::timeout(Duration::from_secs(30), async {
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing to storm-mcp: {}", e))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing storm-mcp stdin: {}", e))?;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| "Timed out writing request to storm-mcp after 30 seconds".to_string())??;
+
+    let resp_line = tokio::time::timeout(
+        Duration::from_secs(120),
+        read_bounded_line(stdout, 8 * 1024 * 1024),
+    )
+    .await
+    .map_err(|_| "Timed out waiting 120 seconds for storm-mcp response".to_string())??
+    .ok_or_else(|| "storm-mcp process exited unexpectedly".to_string())?;
+    let response: Value = serde_json::from_str(&resp_line)
+        .map_err(|e| format!("Invalid JSON from storm-mcp: {}", e))?;
+    validate_rpc_response_id(&response, id)?;
+    Ok(response)
 }
 
-async fn run_git_with_token(
-    args: &[&str],
-    cwd: &Path,
-    token: &str,
-) -> Result<String, String> {
+async fn run_git_with_token(args: &[&str], cwd: &Path, token: &str) -> Result<String, String> {
     let credentials = format!("x-access-token:{}", token);
     let encoded_credentials =
         base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes());
@@ -562,7 +738,10 @@ async fn run_git_with_token(
             .replace(token, "[REDACTED]")
             .replace(&encoded_credentials, "[REDACTED]")
             .replace(&auth_header, "[REDACTED]");
-        return Err(format!("authenticated git command failed: {}", sanitized.trim()));
+        return Err(format!(
+            "authenticated git command failed: {}",
+            sanitized.trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -629,6 +808,28 @@ pub fn validate_git_ref(branch: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_selected_path(path: &str) -> Result<String, String> {
+    let normalized = path.trim_start_matches("./").trim_end_matches('/');
+    if normalized.is_empty() {
+        return Ok(".".to_string());
+    }
+    if normalized.contains('\\') {
+        return Err(format!(
+            "Refusing repository path with a backslash: '{}'",
+            path
+        ));
+    }
+    Ok(normalized.to_string())
+}
+
+fn selected_path_covers(selected: &str, staged_path: &str) -> bool {
+    selected == "."
+        || staged_path == selected
+        || staged_path
+            .strip_prefix(selected)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
 pub fn isolated_workspace_dir(base: &Path, user_id: u64, owner: &str, repo: &str) -> PathBuf {
     base.join(format!("u_{}", user_id))
         .join(format!("{}__{}", owner, repo))
@@ -666,10 +867,62 @@ mod tests {
     }
 
     #[test]
+    fn selected_push_paths_are_normalized_before_coverage_checks() {
+        let selected = normalize_selected_path("./src/").unwrap();
+        assert_eq!(selected, "src");
+        assert!(selected_path_covers(&selected, "src/main.rs"));
+        assert!(selected_path_covers(&selected, "src"));
+        assert!(!selected_path_covers(&selected, "src2/main.rs"));
+        assert_eq!(normalize_selected_path("./").unwrap(), ".");
+        assert!(normalize_selected_path("src\\main.rs").is_err());
+    }
+
+    #[test]
     fn scrub_tokens_redacts_git_credentials() {
-        let raw = "fatal: unable to access 'https://x-access-token:ghs_SECRET123@github.com/a/b.git/'";
+        let raw =
+            "fatal: unable to access 'https://x-access-token:ghs_SECRET123@github.com/a/b.git/'";
         let clean = scrub_tokens(raw);
         assert!(!clean.contains("ghs_SECRET123"));
         assert!(clean.contains("x-access-token:***@github.com"));
+    }
+}
+
+#[cfg(test)]
+mod rpc_response_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_the_matching_numeric_request_id() {
+        assert!(
+            validate_rpc_response_id(&json!({ "jsonrpc": "2.0", "id": 7, "result": {} }), 7)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_bounded_json_rpc_lines() {
+        let (mut writer, reader) = tokio::io::duplex(32);
+        writer.write_all(b"ok\n").await.unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader);
+        assert_eq!(
+            read_bounded_line(&mut reader, 32).await.unwrap().as_deref(),
+            Some("ok\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_json_rpc_lines_over_the_configured_limit() {
+        let (mut writer, reader) = tokio::io::duplex(32);
+        writer.write_all(b"12345\n").await.unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader);
+        assert!(read_bounded_line(&mut reader, 4).await.is_err());
+    }
+
+    #[test]
+    fn rejects_mismatched_or_missing_request_ids() {
+        assert!(validate_rpc_response_id(&json!({ "id": 8, "result": {} }), 7).is_err());
+        assert!(validate_rpc_response_id(&json!({ "result": {} }), 7).is_err());
     }
 }
