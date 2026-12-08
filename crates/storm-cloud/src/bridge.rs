@@ -529,7 +529,9 @@ impl SessionManager {
             let mut ws = workspace.lock().await;
             ws.last_used = Instant::now();
             let req_id = ws.next_req_id;
-            ws.next_req_id = ws.next_req_id.checked_add(1)
+            ws.next_req_id = ws
+                .next_req_id
+                .checked_add(1)
                 .ok_or_else(|| "JSON-RPC request id space exhausted".to_string())?;
 
             match rpc_call(
