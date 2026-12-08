@@ -177,6 +177,9 @@ jobs:
               echo "::error::The triggering release tag ${TAG} does not exist on origin."
               exit 1
             fi
+          elif git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} already exists. Use its tag-push workflow instead of dispatching a second release."
+            exit 1
           fi
 
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
@@ -207,14 +210,10 @@ jobs:
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
         run: |
           set -euo pipefail
-          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-            echo "Tag ${RELEASE_TAG} already exists; leaving it unchanged."
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
-            git push origin "${RELEASE_TAG}"
-          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
+          git push origin "${RELEASE_TAG}"
 
       - name: Download all release binaries
         uses: actions/download-artifact@v4
