@@ -2,10 +2,14 @@ use ignore::WalkBuilder;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 use storm_ast::{parse_source, render_compact_signatures, ParsedFile, SupportedLang};
 use storm_spectral::{CodeGraph, ContextItemInput};
+
+/// Maximum source-file size admitted to the AST index (4 MiB).
+pub(crate) const MAX_INDEXED_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -150,6 +154,7 @@ impl WorkspaceIndex {
 
         let mut active_rels: HashSet<String> = HashSet::with_capacity(found.len());
         let mut jobs: Vec<(String, PathBuf, SystemTime, u64, Option<u64>)> = Vec::new();
+        let mut oversized_files: Vec<(String, u64)> = Vec::new();
 
         for abs_path in found {
             let rel = self.relative_str(&abs_path);
@@ -159,6 +164,11 @@ impl WorkspaceIndex {
                 Ok(m) => (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
                 Err(_) => (SystemTime::UNIX_EPOCH, 0),
             };
+
+            if byte_len > MAX_INDEXED_SOURCE_FILE_BYTES {
+                oversized_files.push((rel, byte_len));
+                continue;
+            }
 
             let prev_stamp = self.file_stamps.get(&rel).copied();
             if let Some((prev_mtime, prev_len, _)) = prev_stamp {
@@ -189,6 +199,16 @@ impl WorkspaceIndex {
 
         let mut parsed_count = 0usize;
         let mut changed = false;
+        for (rel, byte_len) in oversized_files {
+            self.read_errors.push(format!(
+                "{}: skipped source file ({} bytes exceeds {} byte indexing limit)",
+                rel, byte_len, MAX_INDEXED_SOURCE_FILE_BYTES
+            ));
+            if self.files.remove(&rel).is_some() {
+                changed = true;
+            }
+            self.file_stamps.remove(&rel);
+        }
         for outcome in outcomes {
             match outcome {
                 SyncJobOutcome::UnchangedHash {
@@ -530,7 +550,22 @@ fn run_sync_job(
     byte_len: u64,
     prev_hash: Option<u64>,
 ) -> SyncJobOutcome {
-    match fs::read_to_string(&abs_path) {
+    let read_result = (|| -> Result<String, String> {
+        let file = fs::File::open(&abs_path).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::with_capacity(byte_len.min(MAX_INDEXED_SOURCE_FILE_BYTES) as usize);
+        file.take(MAX_INDEXED_SOURCE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_INDEXED_SOURCE_FILE_BYTES {
+            return Err(format!(
+                "source file grew beyond the {} byte indexing limit while being read",
+                MAX_INDEXED_SOURCE_FILE_BYTES
+            ));
+        }
+        String::from_utf8(bytes).map_err(|e| format!("source is not valid UTF-8: {}", e))
+    })();
+
+    match read_result {
         Ok(content) => {
             let content_hash = fnv1a_64(content.as_bytes());
             if prev_hash == Some(content_hash) {
