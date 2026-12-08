@@ -399,7 +399,12 @@ impl SessionManager {
             let staged_before = run_git(&["diff", "--cached", "--name-only", "-z"], &ws_dir).await?;
             for staged_path in staged_before.split('\0').filter(|path| !path.is_empty()) {
                 let covered = validated_paths.iter().any(|selected| {
-                    staged_path == selected || staged_path.strip_prefix(selected).is_some_and(|suffix| suffix.starts_with('/'))
+                    let selected = selected.trim_start_matches("./").trim_end_matches('/');
+                    selected == "."
+                        || staged_path == selected
+                        || staged_path
+                            .strip_prefix(selected)
+                            .is_some_and(|suffix| suffix.starts_with('/'))
                 });
                 if !covered {
                     return Err(format!("Refusing to commit pre-staged path '{}' outside the explicit paths selection", staged_path));
