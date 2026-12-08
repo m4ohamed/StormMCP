@@ -335,7 +335,10 @@ impl SessionManager {
             .filter(|s| !s.is_empty())
             .ok_or("Missing required argument: message")?;
 
-        let workspace = self.sessions.lock().await
+        let workspace = self
+            .sessions
+            .lock()
+            .await
             .get(&session.github_user_id)
             .cloned()
             .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
