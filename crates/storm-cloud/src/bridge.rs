@@ -813,7 +813,7 @@ fn normalize_selected_path(path: &str) -> Result<String, String> {
     if normalized.is_empty() {
         return Ok(".".to_string());
     }
-    if normalized.contains('\\\\') {
+    if normalized.contains('\\') {
         return Err(format!("Refusing repository path with a backslash: '{}'", path));
     }
     Ok(normalized.to_string())
@@ -871,7 +871,7 @@ mod tests {
         assert!(selected_path_covers(&selected, "src"));
         assert!(!selected_path_covers(&selected, "src2/main.rs"));
         assert_eq!(normalize_selected_path("./").unwrap(), ".");
-        assert!(normalize_selected_path("src\\\\main.rs").is_err());
+        assert!(normalize_selected_path("src\\main.rs").is_err());
     }
 
     #[test]
