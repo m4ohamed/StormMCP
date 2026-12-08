@@ -52,7 +52,7 @@ jobs:
             exit 1
           fi
           TAG="v${VERSION}"
-          git fetch origin main --tags
+          git fetch origin +refs/heads/main:refs/remotes/origin/main --tags
 
           REMOTE_TAG="$(git ls-remote --refs origin "refs/tags/${TAG}")"
           if [[ -n "${REMOTE_TAG}" ]]; then
