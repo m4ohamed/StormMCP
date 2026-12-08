@@ -262,12 +262,13 @@ impl WorkspaceIndex {
     /// Returns a cached dependency graph for the current workspace generation, building it
     /// lazily once after any file addition, modification, or removal.
     pub fn dependency_graph(&mut self) -> &CodeGraph {
-        if let Some(graph) = self.cached_graph.as_ref() {
+        if self.cached_graph.is_some() {
             self.graph_cache_hits += 1;
-            return graph;
+        } else {
+            let graph = self.build_dependency_graph();
+            self.cached_graph = Some(graph);
         }
-        let graph = self.build_dependency_graph();
-        self.cached_graph.get_or_insert(graph)
+        self.cached_graph.as_ref().unwrap()
     }
 
     pub fn relative_str(&self, abs: &Path) -> String {
