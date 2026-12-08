@@ -617,6 +617,17 @@ where
         .map_err(|e| format!("storm-mcp response was not valid UTF-8: {}", e))
 }
 
+fn validate_rpc_response_id(response: &Value, expected_id: u64) -> Result<(), String> {
+    if response.get("id") == Some(&json!(expected_id)) {
+        return Ok(());
+    }
+    Err(format!(
+        "JSON-RPC response id mismatch: expected {}, received {}",
+        expected_id,
+        response.get("id").map(Value::to_string).unwrap_or_else(|| "<missing>".to_string())
+    ))
+}
+
 async fn rpc_call(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
@@ -650,13 +661,7 @@ async fn rpc_call(
     .ok_or_else(|| "storm-mcp process exited unexpectedly".to_string())?;
     let response: Value = serde_json::from_str(&resp_line)
         .map_err(|e| format!("Invalid JSON from storm-mcp: {}", e))?;
-    if response.get("id") != Some(&json!(id)) {
-        return Err(format!(
-            "JSON-RPC response id mismatch: expected {}, received {}",
-            id,
-            response.get("id").map(Value::to_string).unwrap_or_else(|| "<missing>".to_string())
-        ));
-    }
+    validate_rpc_response_id(&response, id)?;
     Ok(response)
 }
 
@@ -794,5 +799,22 @@ mod tests {
         let clean = scrub_tokens(raw);
         assert!(!clean.contains("ghs_SECRET123"));
         assert!(clean.contains("x-access-token:***@github.com"));
+    }
+}
+
+
+#[cfg(test)]
+mod rpc_response_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_the_matching_numeric_request_id() {
+        assert!(validate_rpc_response_id(&json!({ "jsonrpc": "2.0", "id": 7, "result": {} }), 7).is_ok());
+    }
+
+    #[test]
+    fn rejects_mismatched_or_missing_request_ids() {
+        assert!(validate_rpc_response_id(&json!({ "id": 8, "result": {} }), 7).is_err());
+        assert!(validate_rpc_response_id(&json!({ "result": {} }), 7).is_err());
     }
 }
