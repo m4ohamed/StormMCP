@@ -803,7 +803,8 @@ mod tests {
 
     #[test]
     fn scrub_tokens_redacts_git_credentials() {
-        let raw = "fatal: unable to access 'https://x-access-token:ghs_SECRET123@github.com/a/b.git/'";
+        let raw =
+            "fatal: unable to access 'https://x-access-token:ghs_SECRET123@github.com/a/b.git/'";
         let clean = scrub_tokens(raw);
         assert!(!clean.contains("ghs_SECRET123"));
         assert!(clean.contains("x-access-token:***@github.com"));
