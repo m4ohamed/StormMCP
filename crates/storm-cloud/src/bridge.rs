@@ -538,7 +538,9 @@ impl SessionManager {
                 req_id,
                 "tools/call",
                 json!({ "name": tool_name, "arguments": args }),
-            ).await {
+            )
+            .await
+            {
                 Ok(resp) => {
                     if let Some(res) = resp.get("result") {
                         (Ok(res.clone()), false)
