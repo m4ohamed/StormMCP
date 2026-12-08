@@ -249,7 +249,10 @@ impl SessionManager {
                     let _ = std::fs::remove_dir_all(&guard.dir);
                 }
                 let mut guard = self.sessions.lock().await;
-                if guard.get(&oldest_uid).is_some_and(|current| Arc::ptr_eq(current, &oldest_workspace)) {
+                if guard
+                    .get(&oldest_uid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &oldest_workspace))
+                {
                     guard.remove(&oldest_uid);
                 }
             }
