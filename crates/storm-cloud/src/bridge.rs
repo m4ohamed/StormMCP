@@ -64,7 +64,10 @@ impl SessionManager {
                     };
                     if expired {
                         let mut guard = mgr.sessions.lock().await;
-                        if guard.get(&uid).is_some_and(|current| Arc::ptr_eq(current, &workspace)) {
+                        if guard
+                            .get(&uid)
+                            .is_some_and(|current| Arc::ptr_eq(current, &workspace))
+                        {
                             guard.remove(&uid);
                         }
                     }
