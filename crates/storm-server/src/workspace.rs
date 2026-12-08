@@ -110,7 +110,7 @@ enum SyncJobOutcome {
         content: String,
         parsed: ParsedFile,
     },
-    Error(String),
+    Error { rel: String, message: String },
 }
 
 impl WorkspaceIndex {
@@ -232,8 +232,12 @@ impl WorkspaceIndex {
                     parsed_count += 1;
                     changed = true;
                 }
-                SyncJobOutcome::Error(msg) => {
-                    self.read_errors.push(msg);
+                SyncJobOutcome::Error { rel, message } => {
+                    self.read_errors.push(message);
+                    if self.files.remove(&rel).is_some() {
+                        changed = true;
+                    }
+                    self.file_stamps.remove(&rel);
                 }
             }
         }
@@ -586,7 +590,10 @@ fn run_sync_job(
                 parsed,
             }
         }
-        Err(e) => SyncJobOutcome::Error(format!("{}: {}", rel, e)),
+        Err(e) => SyncJobOutcome::Error {
+            rel: rel.clone(),
+            message: format!("{}: {}", rel, e),
+        },
     }
 }
 
