@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
@@ -237,7 +237,7 @@ impl SessionManager {
         let mut oldest: Option<(u64, Instant, Arc<Mutex<UserWorkspace>>)> = None;
         for (uid, workspace) in snapshot {
             let last_used = workspace.lock().await.last_used;
-            if oldest.as_ref().is_none_or(|(_, seen, _)| last_used < *seen) {
+            if oldest.as_ref().map_or(true, |(_, seen, _)| last_used < *seen) {
                 oldest = Some((uid, last_used, workspace));
             }
         }
@@ -572,6 +572,42 @@ async fn spawn_storm_mcp(
     Ok((child, stdin, BufReader::new(stdout)))
 }
 
+async fn read_bounded_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut bytes = Vec::with_capacity(1024);
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("Failed reading from storm-mcp: {}", e))?;
+        if available.is_empty() {
+            return if bytes.is_empty() {
+                Ok(None)
+            } else {
+                Err("storm-mcp closed stdout before completing a JSON-RPC line".to_string())
+            };
+        }
+        let newline = available.iter().position(|byte| *byte == b'\\n');
+        let take_len = newline.map_or(available.len(), |position| position + 1);
+        if bytes.len().saturating_add(take_len) > max_bytes {
+            return Err(format!("storm-mcp response exceeded the {} byte protocol line limit", max_bytes));
+        }
+        bytes.extend_from_slice(&available[..take_len]);
+        reader.consume(take_len);
+        if newline.is_some() {
+            break;
+        }
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("storm-mcp response was not valid UTF-8: {}", e))
+}
+
 async fn rpc_call(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
@@ -596,17 +632,13 @@ async fn rpc_call(
         .await
         .map_err(|e| format!("Failed flushing storm-mcp stdin: {}", e))?;
 
-    let mut resp_line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(120), stdout.read_line(&mut resp_line))
-        .await
-        .map_err(|_| "Timed out waiting 120 seconds for storm-mcp response".to_string())?
-        .map_err(|e| format!("Failed reading from storm-mcp: {}", e))?;
-    if n == 0 {
-        return Err("storm-mcp process exited unexpectedly".to_string());
-    }
-    if resp_line.len() > 8 * 1024 * 1024 {
-        return Err("storm-mcp response exceeded the 8 MiB protocol line limit".to_string());
-    }
+    let resp_line = tokio::time::timeout(
+        Duration::from_secs(120),
+        read_bounded_line(stdout, 8 * 1024 * 1024),
+    )
+    .await
+    .map_err(|_| "Timed out waiting 120 seconds for storm-mcp response".to_string())??
+    .ok_or_else(|| "storm-mcp process exited unexpectedly".to_string())?;
     let response: Value = serde_json::from_str(&resp_line)
         .map_err(|e| format!("Invalid JSON from storm-mcp: {}", e))?;
     if response.get("id") != Some(&json!(id)) {
