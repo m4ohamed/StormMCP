@@ -404,7 +404,8 @@ impl SessionManager {
                 });
             }
 
-            let staged_before = run_git(&["diff", "--cached", "--name-only", "-z"], &ws_dir).await?;
+            let staged_before =
+                run_git(&["diff", "--cached", "--name-only", "-z"], &ws_dir).await?;
             for staged_path in staged_before.split('\0').filter(|path| !path.is_empty()) {
                 let covered = validated_paths.iter().any(|selected| {
                     let selected = selected.trim_start_matches("./").trim_end_matches('/');
