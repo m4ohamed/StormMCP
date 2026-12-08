@@ -3,13 +3,12 @@ name: StormMCP CI & Release
 on:
   push:
     branches: ["main"]
-    tags: ["v*"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version; must exactly match npm/package.json (for example 1.0.0)"
+        description: "Release version; must exactly match npm/package.json (for example 0.9.9)"
         required: true
         type: string
 
@@ -125,10 +124,14 @@ jobs:
   release:
     name: Publish npm package & GitHub Release
     needs: [test-and-build, storm-cloud, npm-package-check]
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    concurrency:
+      group: stormmcp-release
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
 
     steps:
       - name: Checkout repository
@@ -142,7 +145,7 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
-      - name: Validate release version and tag
+      - name: Validate release version and prepare recoverable tag
         id: release_meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -150,16 +153,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
-              echo "::error::Manual releases must be dispatched from main."
-              exit 1
-            fi
-            VERSION="${INPUT_VERSION}"
-          else
-            VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::Manual releases must be dispatched from main."
+            exit 1
           fi
 
+          VERSION="${INPUT_VERSION}"
           if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Invalid release version: ${VERSION}. Expected X.Y.Z."
             exit 1
@@ -172,48 +171,35 @@ jobs:
           fi
 
           TAG="v${VERSION}"
-          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-            if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-              echo "::error::The triggering release tag ${TAG} does not exist on origin."
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            TAG_COMMIT="$(git rev-list -n 1 "${TAG}")"
+            if [[ "${TAG_COMMIT}" != "${GITHUB_SHA}" ]]; then
+              echo "::error::Tag ${TAG} already exists but points to ${TAG_COMMIT}, not this workflow commit ${GITHUB_SHA}. Refusing to reuse it."
               exit 1
             fi
-          elif git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "::error::Tag ${TAG} already exists. Use its tag-push workflow instead of dispatching a second release."
-            exit 1
+            echo "Reusing existing tag ${TAG} on the same commit for recovery."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
           fi
 
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
-      - name: Publish npm package (idempotent)
-        working-directory: npm
+      - name: Create or reuse GitHub draft release
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          set -euo pipefail
-          VERSION="${{ steps.release_meta.outputs.version }}"
-
-          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "::error::Missing NPM_TOKEN repository secret."
-            exit 1
-          fi
-
-          if npm view "storm-mcp@${VERSION}" version >/dev/null 2>&1; then
-            echo "storm-mcp@${VERSION} is already published; skipping."
-          else
-            npm publish --access public
-          fi
-
-      - name: Create and push release tag for manual releases
-        if: github.event_name == 'workflow_dispatch'
-        env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
-          git push origin "${RELEASE_TAG}"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Reusing existing GitHub Release ${RELEASE_TAG}."
+          else
+            gh release create "${RELEASE_TAG}" --draft --title "StormMCP (${RELEASE_TAG})" --generate-notes
+          fi
 
       - name: Download all release binaries
         uses: actions/download-artifact@v4
@@ -221,23 +207,61 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Verify staged binaries
-        run: ls -lh release-assets
-
-      - name: Generate SHA256SUMS.txt
+      - name: Verify staged binaries and generate checksums
+        shell: bash
         run: |
+          set -euo pipefail
+          test -s release-assets/storm-mcp-linux-x86_64
+          test -s release-assets/storm-mcp-windows-x86_64.exe
           cd release-assets
           sha256sum storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.release_meta.outputs.tag }}
-          name: StormMCP (${{ steps.release_meta.outputs.tag }})
-          generate_release_notes: true
-          make_latest: true
-          files: |
-            release-assets/storm-mcp-linux-x86_64
-            release-assets/storm-mcp-windows-x86_64.exe
-            release-assets/SHA256SUMS.txt
+      - name: Upload or replace draft release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "${RELEASE_TAG}" \
+            release-assets/storm-mcp-linux-x86_64 \
+            release-assets/storm-mcp-windows-x86_64.exe \
+            release-assets/SHA256SUMS.txt \
+            --clobber
+
+      - name: Publish npm package with provenance (idempotent)
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ steps.release_meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
+            echo "::error::Missing NPM_TOKEN repository secret."
+            exit 1
+          fi
+
+          if npm view "storm-mcp@${RELEASE_VERSION}" version >/dev/null 2>&1; then
+            LOCAL_INTEGRITY="$(npm pack --json | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const p=JSON.parse(s);if(!p[0]?.integrity)process.exit(2);process.stdout.write(p[0].integrity);});')"
+            PUBLISHED_INTEGRITY="$(npm view "storm-mcp@${RELEASE_VERSION}" dist.integrity)"
+            if [[ "${LOCAL_INTEGRITY}" != "${PUBLISHED_INTEGRITY}" ]]; then
+              echo "::error::storm-mcp@${RELEASE_VERSION} exists on npm but its integrity does not match this commit. Refusing to silently skip."
+              exit 1
+            fi
+            echo "storm-mcp@${RELEASE_VERSION} is already published with matching integrity; skipping publish."
+          else
+            npm publish --access public --provenance --tag latest
+          fi
+
+      - name: Publish GitHub Release after npm succeeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_ID="$(gh release view "${RELEASE_TAG}" --json databaseId --jq '.databaseId')"
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F make_latest=true
