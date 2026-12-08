@@ -237,7 +237,10 @@ impl SessionManager {
         let mut oldest: Option<(u64, Instant, Arc<Mutex<UserWorkspace>>)> = None;
         for (uid, workspace) in snapshot {
             let last_used = workspace.lock().await.last_used;
-            if oldest.as_ref().map_or(true, |(_, seen, _)| last_used < *seen) {
+            if oldest
+                .as_ref()
+                .map_or(true, |(_, seen, _)| last_used < *seen)
+            {
                 oldest = Some((uid, last_used, workspace));
             }
         }
