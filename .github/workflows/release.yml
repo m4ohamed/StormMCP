@@ -257,28 +257,8 @@ jobs:
             fi
           done
 
-      - name: Make release public before npm publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          RELEASE_JSON="$(gh release view "${RELEASE_TAG}" --json databaseId,isDraft,assets)"
-          RELEASE_ID="$(printf '%s' "${RELEASE_JSON}" | jq -r '.databaseId')"
-          IS_DRAFT="$(printf '%s' "${RELEASE_JSON}" | jq -r '.isDraft')"
-          ASSET_COUNT="$(printf '%s' "${RELEASE_JSON}" | jq '.assets | length')"
-          if [[ "${ASSET_COUNT}" -lt 3 ]]; then
-            echo "::error::Release assets are incomplete; refusing to publish npm."
-            exit 1
-          fi
-          if [[ "${IS_DRAFT}" == "true" ]]; then
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false -F make_latest=true
-          else
-            echo "Release is already public; leaving its published metadata unchanged."
-          fi
-
-      - name: Publish npm package with provenance (idempotent)
+      - name: Verify npm version state before making release public
+        id: npm_state
         working-directory: npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -300,14 +280,44 @@ jobs:
             LOCAL_INTEGRITY="$(npm pack --json | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const p=JSON.parse(s);if(!p[0]?.integrity)process.exit(2);process.stdout.write(p[0].integrity);});')"
             PUBLISHED_INTEGRITY="$(npm view "storm-mcp@${RELEASE_VERSION}" dist.integrity)"
             if [[ "${LOCAL_INTEGRITY}" != "${PUBLISHED_INTEGRITY}" ]]; then
-              echo "::error::Published npm version integrity differs from the tagged source. Refusing to skip or overwrite."
+              echo "::error::Published npm version integrity differs from the tagged source. Refusing to publish or overwrite the GitHub Release."
               exit 1
             fi
-            echo "Matching npm version already exists; publish is safely skipped."
+            echo "Matching npm version already exists."
+            echo "should_publish=false" >> "${GITHUB_OUTPUT}"
           elif grep -q 'E404' /tmp/npm-view.err; then
-            npm publish --access public --provenance --tag latest
+            echo "npm version is not published yet; it will be published after the GitHub Release is public."
+            echo "should_publish=true" >> "${GITHUB_OUTPUT}"
           else
             cat /tmp/npm-view.err
             echo "::error::npm registry lookup failed for a reason other than version-not-found."
             exit 1
           fi
+
+      - name: Make release public before npm publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_JSON="$(gh release view "${RELEASE_TAG}" --json databaseId,isDraft,assets)"
+          RELEASE_ID="$(printf '%s' "${RELEASE_JSON}" | jq -r '.databaseId')"
+          IS_DRAFT="$(printf '%s' "${RELEASE_JSON}" | jq -r '.isDraft')"
+          ASSET_COUNT="$(printf '%s' "${RELEASE_JSON}" | jq '.assets | length')"
+          if [[ "${ASSET_COUNT}" -lt 3 ]]; then
+            echo "::error::Release assets are incomplete; refusing to publish npm."
+            exit 1
+          fi
+          if [[ "${IS_DRAFT}" == "true" ]]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false -F make_latest=true
+          else
+            echo "Release is already public; leaving its published metadata unchanged."
+          fi
+
+      - name: Publish npm package with provenance
+        if: steps.npm_state.outputs.should_publish == 'true'
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance --tag latest
