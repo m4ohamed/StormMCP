@@ -515,40 +515,38 @@ impl SessionManager {
             .cloned()
             .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
 
-        let result = {
+        let (result, invalidate_workspace) = {
             let mut ws = workspace.lock().await;
             ws.last_used = Instant::now();
             let req_id = ws.next_req_id;
             ws.next_req_id = ws.next_req_id.checked_add(1)
                 .ok_or_else(|| "JSON-RPC request id space exhausted".to_string())?;
 
-            let response = rpc_call(
+            match rpc_call(
                 &mut ws.stdin,
                 &mut ws.stdout,
                 req_id,
                 "tools/call",
                 json!({ "name": tool_name, "arguments": args }),
-            ).await;
-
-            match response {
+            ).await {
                 Ok(resp) => {
                     if let Some(res) = resp.get("result") {
-                        Ok(res.clone())
+                        (Ok(res.clone()), false)
                     } else if let Some(err) = resp.get("error") {
-                        Err(format!("storm-mcp error: {}", err))
+                        (Err(format!("storm-mcp error: {}", err)), false)
                     } else {
-                        Err("Invalid response from storm-mcp".to_string())
+                        (Err("Invalid response from storm-mcp".to_string()), false)
                     }
                 }
                 Err(error) => {
                     // A timed-out or desynchronized stdio stream cannot safely be reused.
                     let _ = ws.child.kill().await;
-                    Err(error)
+                    (Err(error), true)
                 }
             }
         };
 
-        if result.is_err() {
+        if invalidate_workspace {
             let mut guard = self.sessions.lock().await;
             if guard.get(&session.github_user_id)
                 .is_some_and(|current| Arc::ptr_eq(current, &workspace))
