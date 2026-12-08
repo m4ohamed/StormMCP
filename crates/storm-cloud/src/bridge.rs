@@ -96,7 +96,7 @@ impl SessionManager {
                     "properties": {
                         "message": { "type": "string", "description": "Git commit message" },
                         "branch": { "type": "string", "description": "Target branch to push (defaults to opened branch)" },
-                        "paths": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "type": "string" }, "description": "Explicit workspace-relative files/directories to stage; no implicit git add -A." }
+                        "paths": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "type": "string" }, "description": "Explicit workspace-relative files/directories to stage when the tree is dirty; omit to retry a previous failed push on a clean tree." }
                     },
                     "required": ["message"]
                 }
@@ -643,14 +643,22 @@ async fn rpc_call(
     });
     let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     line.push('\n');
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing to storm-mcp: {}", e))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing storm-mcp stdin: {}", e))?;
+    if line.len() > 8 * 1024 * 1024 {
+        return Err("StormMCP request exceeded the 8 MiB protocol line limit".to_string());
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing to storm-mcp: {}", e))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing storm-mcp stdin: {}", e))?;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| "Timed out writing request to storm-mcp after 30 seconds".to_string())??;
 
     let resp_line = tokio::time::timeout(
         Duration::from_secs(120),
