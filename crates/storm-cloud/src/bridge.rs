@@ -159,12 +159,7 @@ impl SessionManager {
         Ok(tools)
     }
 
-    pub async fn call_tool(
-        &self,
-        session: &UserSession,
-        tool_name: &str,
-        args: &Value,
-    ) -> Value {
+    pub async fn call_tool(&self, session: &UserSession, tool_name: &str, args: &Value) -> Value {
         match tool_name {
             "storm_repo_open" => match self.handle_repo_open(session, args).await {
                 Ok(v) => ok_tool_json(&v),
