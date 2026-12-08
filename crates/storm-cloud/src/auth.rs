@@ -19,6 +19,7 @@ pub struct UserSession {
 pub struct OAuthState {
     pub redirect_uri: Option<String>,
     pub client_state: Option<String>,
+    pub code_challenge: Option<String>,
     pub exp: u64,
 }
 

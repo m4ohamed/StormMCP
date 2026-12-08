@@ -1,5 +1,6 @@
 use crate::auth::{authorize_user_repo, RepoAccessLevel, UserSession};
 use crate::config::CloudConfig;
+use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -230,27 +231,27 @@ impl SessionManager {
         std::fs::create_dir_all(&ws_dir)
             .map_err(|e| format!("Failed to create isolated workspace dir: {}", e))?;
 
-        let clone_url = format!(
-            "https://x-access-token:{}@github.com/{}/{}.git",
-            scoped.token, owner, repo
-        );
-        run_git(
+        // Keep credentials out of both the clone URL and .git/config. Git receives
+        // the short-lived installation token through process-scoped config only.
+        let clean_url = format!("https://github.com/{}/{}.git", owner, repo);
+        if let Err(error) = run_git_with_token(
             &[
                 "clone",
                 "--depth",
                 "1",
                 "--branch",
                 &branch,
-                &clone_url,
+                &clean_url,
                 ".",
             ],
             &ws_dir,
+            &scoped.token,
         )
-        .await?;
-
-        // Scrub token from .git/config immediately so it never persists on disk.
-        let clean_url = format!("https://github.com/{}/{}.git", owner, repo);
-        let _ = run_git(&["remote", "set-url", "origin", &clean_url], &ws_dir).await;
+        .await
+        {
+            let _ = std::fs::remove_dir_all(&ws_dir);
+            return Err(error);
+        }
         let _ = run_git(&["config", "user.name", &session.github_login], &ws_dir).await;
         let noreply = format!(
             "{}+{}@users.noreply.github.com",
@@ -351,12 +352,9 @@ impl SessionManager {
         run_git(&["add", "-A"], &ws_dir).await?;
         run_git(&["commit", "-m", message], &ws_dir).await?;
 
-        let push_url = format!(
-            "https://x-access-token:{}@github.com/{}/{}.git",
-            scoped.token, owner, repo
-        );
+        let push_url = format!("https://github.com/{}/{}.git", owner, repo);
         let refspec = format!("HEAD:refs/heads/{}", target_branch);
-        run_git(&["push", &push_url, &refspec], &ws_dir).await?;
+        run_git_with_token(&["push", &push_url, &refspec], &ws_dir, &scoped.token).await?;
 
         let sha = run_git(&["rev-parse", "HEAD"], &ws_dir)
             .await
@@ -537,6 +535,36 @@ async fn rpc_call(
         return Err("storm-mcp process exited unexpectedly".to_string());
     }
     serde_json::from_str(&resp_line).map_err(|e| format!("Invalid JSON from storm-mcp: {}", e))
+}
+
+async fn run_git_with_token(
+    args: &[&str],
+    cwd: &Path,
+    token: &str,
+) -> Result<String, String> {
+    let credentials = format!("x-access-token:{}", token);
+    let encoded_credentials =
+        base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes());
+    let auth_header = format!("AUTHORIZATION: basic {}", encoded_credentials);
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+        .env("GIT_CONFIG_VALUE_0", &auth_header)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to invoke authenticated git: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let sanitized = scrub_tokens(&stderr)
+            .replace(token, "[REDACTED]")
+            .replace(&encoded_credentials, "[REDACTED]")
+            .replace(&auth_header, "[REDACTED]");
+        return Err(format!("authenticated git command failed: {}", sanitized.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 async fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {

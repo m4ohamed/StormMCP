@@ -63,9 +63,35 @@ jobs:
           path: dist/${{ matrix.bin_name }}
           if-no-files-found: error
 
+  storm-cloud:
+    name: Test & Build storm-cloud
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache storm-cloud dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/storm-cloud -> target"
+
+      - name: Run storm-cloud tests
+        run: cargo test --manifest-path crates/storm-cloud/Cargo.toml --verbose
+
+      - name: Run storm-cloud Clippy
+        run: cargo clippy --manifest-path crates/storm-cloud/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build storm-cloud release binary
+        run: cargo build --release --manifest-path crates/storm-cloud/Cargo.toml
+
   release:
     name: Publish GitHub Release
-    needs: test-and-build
+    needs: [test-and-build, storm-cloud]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:

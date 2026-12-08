@@ -31,6 +31,18 @@ pub(crate) const IGNORED_DIRS: &[&str] = &[
     "Recordings",
 ];
 
+/// Returns true when any path component names version-control metadata.
+fn touches_vcs_metadata(path: &Path) -> bool {
+    const PROTECTED: &[&str] = &[".git", ".hg", ".svn", ".jj"];
+    path.components().any(|component| match component {
+        Component::Normal(segment) => segment
+            .to_str()
+            .map(|name| PROTECTED.iter().any(|protected| name.eq_ignore_ascii_case(protected)))
+            .unwrap_or(false),
+        _ => false,
+    })
+}
+
 /// Returns true if a workspace-relative path looks like a test file across
 /// Rust, Dart/Flutter, JS/TS, Python, C/C++, C#/Unity, Go, Java, and Kotlin conventions.
 pub fn is_test_path(rel: &str) -> bool {
@@ -244,7 +256,13 @@ impl WorkspaceIndex {
     }
 
     pub fn resolve_safe(&self, input: &str) -> Result<PathBuf, String> {
+        if touches_vcs_metadata(&self.canonical_root) {
+            return Err("Workspace root is inside protected VCS metadata".to_string());
+        }
         let candidate = Path::new(input);
+        if touches_vcs_metadata(candidate) {
+            return Err(format!("Refusing to access VCS metadata path '{}'", input));
+        }
         for comp in candidate.components() {
             if matches!(comp, Component::ParentDir) {
                 return Err("Path traversal ('..') is forbidden".to_string());
@@ -295,6 +313,12 @@ impl WorkspaceIndex {
                 input,
                 self.canonical_root.display()
             ));
+        }
+        let resolved_relative = resolved
+            .strip_prefix(&self.canonical_root)
+            .map_err(|_| format!("Security violation: '{}' is outside workspace", input))?;
+        if touches_vcs_metadata(resolved_relative) {
+            return Err(format!("Refusing to access VCS metadata path '{}'", input));
         }
 
         Ok(resolved)
@@ -644,6 +668,59 @@ mod tests {
         assert!(idx.resolve_safe(&outside.display().to_string()).is_err());
         assert!(idx.resolve_safe("../outside.rs").is_err());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_vcs_metadata_but_allows_gitignore_files() {
+        let tmp = std::env::temp_dir().join(format!("storm_ws_vcs_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".git")).unwrap();
+        fs::create_dir_all(tmp.join("nested/.svn")).unwrap();
+        fs::write(tmp.join(".git/config"), "[core]\\n").unwrap();
+        fs::write(tmp.join(".gitignore"), "target/\\n").unwrap();
+        let idx = WorkspaceIndex::new(tmp.clone());
+
+        for path in [
+            ".git",
+            ".git/config",
+            "nested/.svn/entries",
+            ".GIT/config",
+            ".jj/repo",
+            ".hg/store",
+        ] {
+            assert!(idx.resolve_safe(path).is_err(), "must reject {path}");
+        }
+        assert!(idx.resolve_safe(".gitignore").is_ok());
+        assert!(idx.resolve_safe(".gitattributes").is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_workspace_roots_inside_vcs_metadata() {
+        let tmp = std::env::temp_dir().join(format!("storm_ws_vcs_root_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".git")).unwrap();
+        fs::write(tmp.join(".git/config"), "[core]\\n").unwrap();
+
+        let idx = WorkspaceIndex::new(tmp.join(".git"));
+        assert!(idx.resolve_safe("config").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_aliases_into_vcs_metadata() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("storm_ws_vcs_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".git")).unwrap();
+        symlink(tmp.join(".git"), tmp.join("metadata-alias")).unwrap();
+        let idx = WorkspaceIndex::new(tmp.clone());
+
+        assert!(idx.resolve_safe("metadata-alias/config").is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 

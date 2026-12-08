@@ -12,6 +12,8 @@ pub struct CloudConfig {
     pub github_client_secret: String,
     pub github_private_key_pem: String,
     pub session_secret: Vec<u8>,
+    pub allowed_redirect_uris: Vec<String>,
+    pub allowed_origins: Vec<String>,
     pub storm_mcp_bin: PathBuf,
     pub workspace_base_dir: PathBuf,
     pub max_active_sessions: usize,
@@ -35,9 +37,14 @@ impl CloudConfig {
         let raw_pem = required_env("GITHUB_APP_PRIVATE_KEY")?;
         let github_private_key_pem = normalize_pem(&raw_pem)?;
         let session_secret = required_env("SESSION_SECRET")?.into_bytes();
-        if session_secret.len() < 16 {
-            return Err("SESSION_SECRET must be at least 16 bytes long".to_string());
+        if session_secret.len() < 32 {
+            return Err("SESSION_SECRET must be at least 32 bytes long".to_string());
         }
+        let allowed_redirect_uris = parse_redirect_uris(
+            &env::var("OAUTH_ALLOWED_REDIRECT_URIS").unwrap_or_default(),
+        )?;
+        let allowed_origins =
+            parse_allowed_origins(&env::var("ALLOWED_ORIGINS").unwrap_or_default())?;
 
         let storm_mcp_bin = env::var("STORM_MCP_BIN")
             .map(PathBuf::from)
@@ -65,6 +72,8 @@ impl CloudConfig {
             github_client_secret,
             github_private_key_pem,
             session_secret,
+            allowed_redirect_uris,
+            allowed_origins,
             storm_mcp_bin,
             workspace_base_dir,
             max_active_sessions,
@@ -78,6 +87,61 @@ impl CloudConfig {
             self.github_app_slug
         )
     }
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+pub fn is_redirect_uri_allowed(candidate: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|registered| registered == candidate)
+}
+
+fn parse_redirect_uris(raw: &str) -> Result<Vec<String>, String> {
+    let values = split_csv(raw);
+    for value in &values {
+        let parsed = url::Url::parse(value)
+            .map_err(|e| format!("Invalid OAUTH_ALLOWED_REDIRECT_URIS entry '{}': {}", value, e))?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(format!(
+                "OAuth redirect URI must be an absolute HTTPS URL without credentials or fragment: '{}'",
+                value
+            ));
+        }
+    }
+    Ok(values)
+}
+
+fn parse_allowed_origins(raw: &str) -> Result<Vec<String>, String> {
+    let values = split_csv(raw);
+    for value in &values {
+        let parsed = url::Url::parse(value)
+            .map_err(|e| format!("Invalid ALLOWED_ORIGINS entry '{}': {}", value, e))?;
+        let host = parsed.host_str().unwrap_or_default();
+        let secure_scheme = parsed.scheme() == "https";
+        let loopback_http = parsed.scheme() == "http"
+            && matches!(host, "localhost" | "127.0.0.1" | "::1");
+        if !(secure_scheme || loopback_http)
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(format!("CORS origin must contain only scheme, host, and optional port: '{}'", value));
+        }
+    }
+    Ok(values)
 }
 
 fn required_env(name: &str) -> Result<String, String> {
@@ -108,6 +172,26 @@ pub fn normalize_pem(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_and_origin_allowlists_are_strict() {
+        assert_eq!(
+            parse_redirect_uris("https://client.example/callback, https://other.example/cb").unwrap(),
+            vec!["https://client.example/callback", "https://other.example/cb"]
+        );
+        let registered = parse_redirect_uris("https://client.example/callback").unwrap();
+        assert!(is_redirect_uri_allowed("https://client.example/callback", &registered));
+        assert!(!is_redirect_uri_allowed("https://client.example.evil/cb", &registered));
+        assert!(!is_redirect_uri_allowed("https://client.example/callback/extra", &registered));
+        assert!(parse_redirect_uris("http://client.example/callback").is_err());
+        assert!(parse_redirect_uris("https://user@client.example/callback").is_err());
+        assert!(parse_redirect_uris("https://client.example/callback#fragment").is_err());
+
+        assert_eq!(parse_allowed_origins("https://client.example, http://localhost:3000").unwrap().len(), 2);
+        assert!(parse_allowed_origins("https://client.example/path").is_err());
+        assert!(parse_allowed_origins("http://client.example").is_err());
+        assert!(parse_allowed_origins("https://user@client.example").is_err());
+    }
 
     #[test]
     fn normalize_pem_handles_escaped_newlines_and_base64() {
