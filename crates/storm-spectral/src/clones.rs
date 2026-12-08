@@ -90,14 +90,14 @@ pub fn detect_jl_semantic_clones(
             continue;
         }
         for j in (i + 1)..n {
-            if !non_zero[j] {
-                continue;
-            }
             if comparisons_evaluated >= MAX_CLONE_COMPARISONS {
                 truncated = true;
                 break 'outer;
             }
             comparisons_evaluated += 1;
+            if !non_zero[j] {
+                continue;
+            }
             let sim = dot(&sketches[i], &sketches[j]).clamp(-1.0, 1.0);
             if sim >= threshold {
                 pairs.push(SemanticClonePair {
