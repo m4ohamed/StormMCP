@@ -2,6 +2,9 @@ use crate::math::{dot, fnv1a_64, l2_norm, normalize_l2, round4, splitmix64};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Hard ceiling on pairwise cosine comparisons to bound worst-case CPU work.
+const MAX_CLONE_COMPARISONS: usize = 5_000_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticClonePair {
     pub file_a: String,
@@ -15,6 +18,8 @@ pub struct SemanticCloneReport {
     pub files_analyzed: usize,
     pub threshold: f64,
     pub clone_pairs: Vec<SemanticClonePair>,
+    pub comparisons_evaluated: usize,
+    pub truncated: bool,
 }
 
 pub fn detect_jl_semantic_clones(
@@ -31,6 +36,8 @@ pub fn detect_jl_semantic_clones(
             files_analyzed: n,
             threshold,
             clone_pairs: Vec::new(),
+            comparisons_evaluated: 0,
+            truncated: false,
         };
     }
 
@@ -76,7 +83,9 @@ pub fn detect_jl_semantic_clones(
     let non_zero: Vec<bool> = sketches.iter().map(|s| l2_norm(s) >= 1e-9).collect();
 
     let mut pairs = Vec::new();
-    for i in 0..n {
+    let mut comparisons_evaluated = 0usize;
+    let mut truncated = false;
+    'outer: for i in 0..n {
         if !non_zero[i] {
             continue;
         }
@@ -84,6 +93,11 @@ pub fn detect_jl_semantic_clones(
             if !non_zero[j] {
                 continue;
             }
+            if comparisons_evaluated >= MAX_CLONE_COMPARISONS {
+                truncated = true;
+                break 'outer;
+            }
+            comparisons_evaluated += 1;
             let sim = dot(&sketches[i], &sketches[j]).clamp(-1.0, 1.0);
             if sim >= threshold {
                 pairs.push(SemanticClonePair {
@@ -107,6 +121,8 @@ pub fn detect_jl_semantic_clones(
         files_analyzed: n,
         threshold,
         clone_pairs: pairs,
+        comparisons_evaluated,
+        truncated,
     }
 }
 
