@@ -315,7 +315,10 @@ impl SessionManager {
             next_req_id: 2,
             last_used: Instant::now(),
         };
-        self.sessions.lock().await.insert(session.github_user_id, Arc::new(Mutex::new(ws)));
+        self.sessions
+            .lock()
+            .await
+            .insert(session.github_user_id, Arc::new(Mutex::new(ws)));
 
         Ok(json!({
             "opened": true,
