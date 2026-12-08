@@ -814,7 +814,10 @@ fn normalize_selected_path(path: &str) -> Result<String, String> {
         return Ok(".".to_string());
     }
     if normalized.contains('\\') {
-        return Err(format!("Refusing repository path with a backslash: '{}'", path));
+        return Err(format!(
+            "Refusing repository path with a backslash: '{}'",
+            path
+        ));
     }
     Ok(normalized.to_string())
 }
