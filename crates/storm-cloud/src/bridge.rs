@@ -218,7 +218,12 @@ impl SessionManager {
             .unwrap_or_else(|| scoped.default_branch.clone());
         validate_git_ref(&branch)?;
 
-        let ws_dir = isolated_workspace_dir(&self.config.workspace_base_dir, session.github_user_id, owner, repo);
+        let ws_dir = isolated_workspace_dir(
+            &self.config.workspace_base_dir,
+            session.github_user_id,
+            owner,
+            repo,
+        );
 
         // Remove the previous workspace under the map lock, then perform async cleanup
         // after releasing it so unrelated users are never blocked by process shutdown.
