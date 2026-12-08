@@ -614,7 +614,10 @@ where
         let newline = available.iter().position(|byte| *byte == b'\n');
         let take_len = newline.map_or(available.len(), |position| position + 1);
         if bytes.len().saturating_add(take_len) > max_bytes {
-            return Err(format!("storm-mcp response exceeded the {} byte protocol line limit", max_bytes));
+            return Err(format!(
+                "storm-mcp response exceeded the {} byte protocol line limit",
+                max_bytes
+            ));
         }
         bytes.extend_from_slice(&available[..take_len]);
         reader.consume(take_len);
