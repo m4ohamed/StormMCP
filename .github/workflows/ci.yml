@@ -98,6 +98,25 @@ jobs:
       - name: Build storm-cloud release binary
         run: cargo build --release --locked --manifest-path crates/storm-cloud/Cargo.toml
 
+  npm-package-check:
+    name: Validate npm package (no publish)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check npm launcher syntax
+        run: node --check npm/bin/storm-mcp.js
+
+      - name: Validate package contents without publishing
+        working-directory: npm
+        run: npm pack --dry-run
+
   release:
     name: Publish GitHub Release
     needs: [test-and-build, storm-cloud]
