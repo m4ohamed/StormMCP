@@ -1,4 +1,4 @@
-name: StormMCP CI & Release
+name: StormMCP CI
 
 on:
   push:
