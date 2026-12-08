@@ -634,7 +634,10 @@ fn validate_rpc_response_id(response: &Value, expected_id: u64) -> Result<(), St
     Err(format!(
         "JSON-RPC response id mismatch: expected {}, received {}",
         expected_id,
-        response.get("id").map(Value::to_string).unwrap_or_else(|| "<missing>".to_string())
+        response
+            .get("id")
+            .map(Value::to_string)
+            .unwrap_or_else(|| "<missing>".to_string())
     ))
 }
 
