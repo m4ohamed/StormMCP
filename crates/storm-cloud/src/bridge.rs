@@ -494,7 +494,10 @@ impl SessionManager {
 
         let pr_resp: Value = self
             .http
-            .post(format!("https://api.github.com/repos/{}/{}/pulls", owner, repo))
+            .post(format!(
+                "https://api.github.com/repos/{}/{}/pulls",
+                owner, repo
+            ))
             .header("Authorization", format!("Bearer {}", scoped.token))
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "StormMCP-Cloud")
