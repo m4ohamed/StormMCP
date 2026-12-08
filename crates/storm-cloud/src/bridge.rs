@@ -461,7 +461,10 @@ impl SessionManager {
             .ok_or("Missing required argument: head")?;
         validate_git_ref(head)?;
 
-        let workspace = self.sessions.lock().await
+        let workspace = self
+            .sessions
+            .lock()
+            .await
             .get(&session.github_user_id)
             .cloned()
             .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
@@ -523,7 +526,10 @@ impl SessionManager {
         tool_name: &str,
         args: &Value,
     ) -> Result<Value, String> {
-        let workspace = self.sessions.lock().await
+        let workspace = self
+            .sessions
+            .lock()
+            .await
             .get(&session.github_user_id)
             .cloned()
             .ok_or("No open repository. Call storm_repo_open(owner, repo) first.")?;
