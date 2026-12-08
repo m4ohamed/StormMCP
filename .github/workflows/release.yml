@@ -1,0 +1,310 @@
+name: StormMCP Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version; must match npm/package.json at the selected release commit (for example 0.9.9)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stormmcp-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve immutable release commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve or create immutable version tag
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::Releases must be dispatched from main."
+            exit 1
+          fi
+
+          VERSION="${INPUT_VERSION}"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version: ${VERSION}"
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          git fetch origin main --tags
+
+          REMOTE_TAG="$(git ls-remote --refs origin "refs/tags/${TAG}")"
+          if [[ -n "${REMOTE_TAG}" ]]; then
+            git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            SOURCE_SHA="$(git rev-list -n 1 "${TAG}")"
+            if ! git merge-base --is-ancestor "${SOURCE_SHA}" origin/main; then
+              echo "::error::Existing tag ${TAG} is not reachable from main. Refusing release."
+              exit 1
+            fi
+            echo "Reusing immutable tag ${TAG} at ${SOURCE_SHA}."
+          else
+            SOURCE_SHA="${GITHUB_SHA}"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" "${SOURCE_SHA}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+          fi
+
+          PACKAGE_VERSION="$(git show "${SOURCE_SHA}:npm/package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).version));')"
+          if [[ "${PACKAGE_VERSION}" != "${VERSION}" ]]; then
+            echo "::error::Tag commit package version ${PACKAGE_VERSION} does not match requested ${VERSION}."
+            exit 1
+          fi
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "source_sha=${SOURCE_SHA}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Test & Build (${{ matrix.os }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            bin_src: target/release/storm-mcp
+            bin_name: storm-mcp-linux-x86_64
+          - os: windows-latest
+            bin_src: target/release/storm-mcp.exe
+            bin_name: storm-mcp-windows-x86_64.exe
+    steps:
+      - name: Checkout exact tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve workspace dependencies
+        run: cargo generate-lockfile
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked --verbose
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin storm-mcp
+
+      - name: Stage release binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.bin_src }}" "dist/${{ matrix.bin_name }}"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.bin_name }}
+          path: dist/${{ matrix.bin_name }}
+          if-no-files-found: error
+
+  storm-cloud:
+    name: Test & Build storm-cloud
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout exact tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache storm-cloud dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/storm-cloud -> target"
+
+      - name: Resolve storm-cloud dependencies
+        run: cargo generate-lockfile --manifest-path crates/storm-cloud/Cargo.toml
+
+      - name: Check Cloud bridge formatting
+        run: rustfmt --edition 2021 --check crates/storm-cloud/src/bridge.rs
+
+      - name: Run storm-cloud tests
+        run: cargo test --manifest-path crates/storm-cloud/Cargo.toml --locked --verbose
+
+      - name: Run storm-cloud Clippy
+        run: cargo clippy --manifest-path crates/storm-cloud/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Build storm-cloud
+        run: cargo build --release --locked --manifest-path crates/storm-cloud/Cargo.toml
+
+  npm-package-check:
+    name: Validate npm package
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check launcher syntax
+        run: node --check npm/bin/storm-mcp.js
+
+      - name: Validate package contents
+        working-directory: npm
+        run: npm pack --dry-run
+
+  publish:
+    name: Publish public assets, then npm
+    needs: [prepare, build, storm-cloud, npm-package-check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout exact tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+
+      - name: Set up Node.js and npm registry
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify binaries and generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s release-assets/storm-mcp-linux-x86_64
+          test -s release-assets/storm-mcp-windows-x86_64.exe
+          cd release-assets
+          sha256sum storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or reuse draft without replacing published assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Reusing release ${RELEASE_TAG}."
+          else
+            gh release create "${RELEASE_TAG}" --draft --title "StormMCP (${RELEASE_TAG})" --generate-notes
+          fi
+
+          mkdir -p existing-assets
+          for asset in storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe SHA256SUMS.txt; do
+            if gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name' | grep -Fxq "${asset}"; then
+              gh release download "${RELEASE_TAG}" --pattern "${asset}" --dir existing-assets
+              if ! cmp -s "release-assets/${asset}" "existing-assets/${asset}"; then
+                echo "::error::Existing release asset ${asset} differs. Refusing to overwrite an immutable release asset."
+                exit 1
+              fi
+              echo "Verified existing immutable asset: ${asset}"
+            else
+              gh release upload "${RELEASE_TAG}" "release-assets/${asset}"
+              echo "Uploaded missing asset: ${asset}"
+            fi
+          done
+
+      - name: Make release public before npm publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_JSON="$(gh release view "${RELEASE_TAG}" --json databaseId,isDraft,assets)"
+          RELEASE_ID="$(printf '%s' "${RELEASE_JSON}" | jq -r '.databaseId')"
+          IS_DRAFT="$(printf '%s' "${RELEASE_JSON}" | jq -r '.isDraft')"
+          ASSET_COUNT="$(printf '%s' "${RELEASE_JSON}" | jq '.assets | length')"
+          if [[ "${ASSET_COUNT}" -lt 3 ]]; then
+            echo "::error::Release assets are incomplete; refusing to publish npm."
+            exit 1
+          fi
+          if [[ "${IS_DRAFT}" == "true" ]]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false -F make_latest=true
+          else
+            echo "Release is already public; leaving its published metadata unchanged."
+          fi
+
+      - name: Publish npm package with provenance (idempotent)
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
+            echo "::error::Missing NPM_TOKEN repository secret."
+            exit 1
+          fi
+
+          set +e
+          npm view "storm-mcp@${RELEASE_VERSION}" version >/tmp/npm-view.out 2>/tmp/npm-view.err
+          VIEW_STATUS=$?
+          set -e
+
+          if [[ "${VIEW_STATUS}" -eq 0 ]]; then
+            LOCAL_INTEGRITY="$(npm pack --json | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const p=JSON.parse(s);if(!p[0]?.integrity)process.exit(2);process.stdout.write(p[0].integrity);});')"
+            PUBLISHED_INTEGRITY="$(npm view "storm-mcp@${RELEASE_VERSION}" dist.integrity)"
+            if [[ "${LOCAL_INTEGRITY}" != "${PUBLISHED_INTEGRITY}" ]]; then
+              echo "::error::Published npm version integrity differs from the tagged source. Refusing to skip or overwrite."
+              exit 1
+            fi
+            echo "Matching npm version already exists; publish is safely skipped."
+          elif grep -q 'E404' /tmp/npm-view.err; then
+            npm publish --access public --provenance --tag latest
+          else
+            cat /tmp/npm-view.err
+            echo "::error::npm registry lookup failed for a reason other than version-not-found."
+            exit 1
+          fi
