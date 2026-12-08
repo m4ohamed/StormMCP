@@ -393,7 +393,12 @@ impl SessionManager {
                 {
                     return Err(format!("Refusing unsafe repository path '{}'", path));
                 }
-                validated_paths.push(path.to_string());
+                let normalized = path.trim_start_matches("./").trim_end_matches('/');
+                validated_paths.push(if normalized.is_empty() {
+                    ".".to_string()
+                } else {
+                    path.to_string()
+                });
             }
 
             let staged_before = run_git(&["diff", "--cached", "--name-only", "-z"], &ws_dir).await?;
