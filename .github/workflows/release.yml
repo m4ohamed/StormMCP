@@ -65,16 +65,19 @@ jobs:
             echo "Reusing immutable tag ${TAG} at ${SOURCE_SHA}."
           else
             SOURCE_SHA="${GITHUB_SHA}"
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${TAG}" "${SOURCE_SHA}" -m "Release ${TAG}"
-            git push origin "${TAG}"
           fi
 
           PACKAGE_VERSION="$(git show "${SOURCE_SHA}:npm/package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).version));')"
           if [[ "${PACKAGE_VERSION}" != "${VERSION}" ]]; then
             echo "::error::Tag commit package version ${PACKAGE_VERSION} does not match requested ${VERSION}."
             exit 1
+          fi
+
+          if [[ -z "${REMOTE_TAG}" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" "${SOURCE_SHA}" -m "Release ${TAG}"
+            git push origin "${TAG}"
           fi
 
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
