@@ -119,7 +119,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [test-and-build, storm-cloud]
+    needs: [test-and-build, storm-cloud, npm-package-check]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
