@@ -548,16 +548,23 @@ impl SessionManager {
 
         let (result, invalidate_workspace) = {
             let mut ws = workspace.lock().await;
-            ws.last_used = Instant::now();
-            let req_id = ws.next_req_id;
-            ws.next_req_id = ws
-                .next_req_id
+            let UserWorkspace {
+                stdin,
+                stdout,
+                child,
+                next_req_id,
+                last_used,
+                ..
+            } = &mut *ws;
+            *last_used = Instant::now();
+            let req_id = *next_req_id;
+            *next_req_id = (*next_req_id)
                 .checked_add(1)
                 .ok_or_else(|| "JSON-RPC request id space exhausted".to_string())?;
 
             match rpc_call(
-                &mut ws.stdin,
-                &mut ws.stdout,
+                stdin,
+                stdout,
                 req_id,
                 "tools/call",
                 json!({ "name": tool_name, "arguments": args }),
@@ -575,7 +582,7 @@ impl SessionManager {
                 }
                 Err(error) => {
                     // A timed-out or desynchronized stdio stream cannot safely be reused.
-                    let _ = ws.child.kill().await;
+                    let _ = child.kill().await;
                     (Err(error), true)
                 }
             }
