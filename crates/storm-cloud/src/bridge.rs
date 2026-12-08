@@ -592,7 +592,7 @@ where
                 Err("storm-mcp closed stdout before completing a JSON-RPC line".to_string())
             };
         }
-        let newline = available.iter().position(|byte| *byte == b'\\n');
+        let newline = available.iter().position(|byte| *byte == b'\n');
         let take_len = newline.map_or(available.len(), |position| position + 1);
         if bytes.len().saturating_add(take_len) > max_bytes {
             return Err(format!("storm-mcp response exceeded the {} byte protocol line limit", max_bytes));
