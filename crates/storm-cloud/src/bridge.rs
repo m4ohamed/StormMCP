@@ -96,7 +96,7 @@ impl SessionManager {
                     "properties": {
                         "message": { "type": "string", "description": "Git commit message" },
                         "branch": { "type": "string", "description": "Target branch to push (defaults to opened branch)" },
-                        "paths": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Explicit workspace-relative files/directories to stage; no implicit git add -A." }
+                        "paths": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "type": "string" }, "description": "Explicit workspace-relative files/directories to stage; no implicit git add -A." }
                     },
                     "required": ["message", "paths"]
                 }
@@ -400,7 +400,7 @@ impl SessionManager {
         let staged_before = run_git(&["diff", "--cached", "--name-only"], &ws_dir).await?;
         for staged_path in staged_before.lines().filter(|path| !path.is_empty()) {
             let covered = validated_paths.iter().any(|selected| {
-                staged_path == selected || (selected.ends_with('/') && staged_path.starts_with(selected))
+                staged_path == selected || staged_path.strip_prefix(selected).is_some_and(|suffix| suffix.starts_with('/'))
             });
             if !covered {
                 return Err(format!("Refusing to commit pre-staged path '{}' outside the explicit paths selection", staged_path));
