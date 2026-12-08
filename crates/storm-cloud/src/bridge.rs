@@ -385,7 +385,9 @@ impl SessionManager {
             }
             let mut validated_paths = Vec::with_capacity(paths.len());
             for value in paths {
-                let path = value.as_str().map(str::trim)
+                let path = value
+                    .as_str()
+                    .map(str::trim)
                     .filter(|path| !path.is_empty())
                     .ok_or("Every paths entry must be a non-empty string")?;
                 let candidate = Path::new(path);
