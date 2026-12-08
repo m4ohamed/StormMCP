@@ -673,11 +673,7 @@ async fn rpc_call(
     Ok(response)
 }
 
-async fn run_git_with_token(
-    args: &[&str],
-    cwd: &Path,
-    token: &str,
-) -> Result<String, String> {
+async fn run_git_with_token(args: &[&str], cwd: &Path, token: &str) -> Result<String, String> {
     let credentials = format!("x-access-token:{}", token);
     let encoded_credentials =
         base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes());
