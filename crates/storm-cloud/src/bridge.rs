@@ -591,10 +591,7 @@ async fn spawn_storm_mcp(
     Ok((child, stdin, BufReader::new(stdout)))
 }
 
-async fn read_bounded_line<R>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Option<String>, String>
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, String>
 where
     R: AsyncBufRead + Unpin,
 {
