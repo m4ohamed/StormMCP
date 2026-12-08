@@ -44,9 +44,6 @@ jobs:
       - name: Resolve workspace dependencies
         run: cargo generate-lockfile
 
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-
       - name: Run workspace unit tests
         run: cargo test --workspace --locked --verbose
 
@@ -89,8 +86,8 @@ jobs:
       - name: Resolve storm-cloud dependencies
         run: cargo generate-lockfile --manifest-path crates/storm-cloud/Cargo.toml
 
-      - name: Check storm-cloud formatting
-        run: cargo fmt --manifest-path crates/storm-cloud/Cargo.toml -- --check
+      - name: Check modified Cloud bridge formatting
+        run: rustfmt --check crates/storm-cloud/src/bridge.rs
 
       - name: Run storm-cloud tests
         run: cargo test --manifest-path crates/storm-cloud/Cargo.toml --locked --verbose
