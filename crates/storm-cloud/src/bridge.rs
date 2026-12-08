@@ -698,7 +698,10 @@ async fn run_git_with_token(
             .replace(token, "[REDACTED]")
             .replace(&encoded_credentials, "[REDACTED]")
             .replace(&auth_header, "[REDACTED]");
-        return Err(format!("authenticated git command failed: {}", sanitized.trim()));
+        return Err(format!(
+            "authenticated git command failed: {}",
+            sanitized.trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
