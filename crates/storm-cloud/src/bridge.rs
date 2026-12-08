@@ -265,7 +265,9 @@ impl SessionManager {
         // the short-lived installation token through process-scoped config only.
         let clean_url = format!("https://github.com/{}/{}.git", owner, repo);
         if let Err(error) = run_git_with_token(
-            &["clone", "--depth", "1", "--branch", &branch, &clean_url, "."],
+            &[
+                "clone", "--depth", "1", "--branch", &branch, &clean_url, ".",
+            ],
             &ws_dir,
             &scoped.token,
         )
