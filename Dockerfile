@@ -1,5 +1,5 @@
 # Stage 1: Build both storm-mcp (core) and storm-cloud (gateway)
-FROM rust:1.85-slim-bookworm AS builder
+FROM rust:1.90-slim-bookworm AS builder
 WORKDIR /build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
