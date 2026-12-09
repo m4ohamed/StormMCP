@@ -19,18 +19,18 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use storm_ast::parse_source;
 use storm_editor::{
-    JournalHealth,
     apply_create_file, apply_delete_file, apply_rename_file, apply_symbol_replace,
     apply_transactional_batch, apply_transactional_replace, collect_missing_parent_dirs,
-    restore_files, BatchEditItem, BatchTxResult, EditJournal, JournalFileSnapshot, TxEditResult,
+    restore_files, BatchEditItem, BatchTxResult, EditJournal, JournalFileSnapshot, JournalHealth,
+    TxEditResult,
 };
 use storm_spectral::{detect_jl_semantic_clones, estimate_tokens};
-use workspace::{is_test_path, WorkspaceIndex};
+use workspace::{is_test_path, ExplicitFileError, WorkspaceIndex};
 
 const MAX_OUTPUT_BYTES: usize = 60_000;
 const BATCH_REPAIR_TTL: Duration = Duration::from_secs(10 * 60);
@@ -62,7 +62,13 @@ fn content_fingerprint(bytes: &[u8]) -> u64 {
 
 fn batch_plan_files_unchanged(plan: &BatchRepairPlan) -> Result<(), String> {
     for (path, expected) in &plan.file_hashes {
-        let bytes = fs::read(path).map_err(|e| format!("Cannot re-read '{}' before batch repair/commit: {}", path.display(), e))?;
+        let bytes = fs::read(path).map_err(|e| {
+            format!(
+                "Cannot re-read '{}' before batch repair/commit: {}",
+                path.display(),
+                e
+            )
+        })?;
         if content_fingerprint(&bytes) != *expected {
             return Err(format!("STALE BATCH PLAN: '{}' changed after preview. Create a new preview; the saved plan was not applied.", path.display()));
         }
@@ -73,8 +79,15 @@ fn batch_plan_files_unchanged(plan: &BatchRepairPlan) -> Result<(), String> {
 fn prune_batch_repair_plans(plans: &mut BTreeMap<String, BatchRepairPlan>) {
     plans.retain(|_, plan| plan.created_at.elapsed() <= BATCH_REPAIR_TTL);
     while plans.len() > 32 {
-        let oldest = plans.iter().min_by_key(|(_, plan)| plan.created_at).map(|(id, _)| id.clone());
-        if let Some(id) = oldest { plans.remove(&id); } else { break; }
+        let oldest = plans
+            .iter()
+            .min_by_key(|(_, plan)| plan.created_at)
+            .map(|(id, _)| id.clone());
+        if let Some(id) = oldest {
+            plans.remove(&id);
+        } else {
+            break;
+        }
     }
 }
 fn compact_batch_preview(result: &BatchTxResult, include_diff: bool) -> Value {
@@ -82,13 +95,19 @@ fn compact_batch_preview(result: &BatchTxResult, include_diff: bool) -> Value {
         .results
         .iter()
         .enumerate()
-        .filter(|(_, item)| !item.message.starts_with("Dry-run validated by Tree-Sitter AST."))
-        .map(|(operation_id, item)| json!({
-            "operationId": operation_id,
-            "file": item.file,
-            "message": item.message,
-            "syntaxErrors": item.syntax_errors
-        }))
+        .filter(|(_, item)| {
+            !item
+                .message
+                .starts_with("Dry-run validated by Tree-Sitter AST.")
+        })
+        .map(|(operation_id, item)| {
+            json!({
+                "operationId": operation_id,
+                "file": item.file,
+                "message": item.message,
+                "syntaxErrors": item.syntax_errors
+            })
+        })
         .collect();
     let summary = json!({
         "valid": !result.rolled_back,
@@ -97,9 +116,12 @@ fn compact_batch_preview(result: &BatchTxResult, include_diff: bool) -> Value {
         "filesModified": 0,
         "message": result.message
     });
-    if include_diff { json!({ "summary": summary, "diffPreview": result }) } else { summary }
+    if include_diff {
+        json!({ "summary": summary, "diffPreview": result })
+    } else {
+        summary
+    }
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifyMode {
@@ -133,9 +155,7 @@ impl CommitOutcome for TxEditResult {
     }
 
     fn is_partial_rollback(&self) -> bool {
-        !self.committed
-            && !self.rolled_back
-            && self.message.contains("PARTIAL ROLLBACK FAILURE")
+        !self.committed && !self.rolled_back && self.message.contains("PARTIAL ROLLBACK FAILURE")
     }
 
     fn append_gate_passed(&mut self, preset: &str) {
@@ -171,9 +191,7 @@ impl CommitOutcome for BatchTxResult {
     }
 
     fn is_partial_rollback(&self) -> bool {
-        !self.committed
-            && !self.rolled_back
-            && self.message.contains("PARTIAL ROLLBACK FAILURE")
+        !self.committed && !self.rolled_back && self.message.contains("PARTIAL ROLLBACK FAILURE")
     }
 
     fn append_gate_passed(&mut self, preset: &str) {
@@ -330,6 +348,7 @@ fn finalize_edit_tx<T: CommitOutcome>(
                         false,
                     ),
                 }
+                index.invalidate_paths(snapshots.iter().map(|s| s.path.as_path()));
                 index.sync_incremental();
                 return err_json(&res);
             }
@@ -388,6 +407,7 @@ fn finalize_edit_tx<T: CommitOutcome>(
                         res.mark_semantic_rollback(combined, false);
                     }
                 }
+                index.invalidate_paths(snapshots.iter().map(|s| s.path.as_path()));
                 index.sync_incremental();
                 return err_json(&res);
             }
@@ -397,29 +417,24 @@ fn finalize_edit_tx<T: CommitOutcome>(
     if let Some(id) = recorded_tx_id {
         if let Err(commit_err) = journal.commit(&id) {
             match restore_files(&snapshots) {
-                Ok(_) => {
-                    match journal.discard(&id) {
-                        Ok(_) => {
-                            res.mark_semantic_rollback(
-                                format!(
-                                    "WAL COMMIT FAILED (rolled back atomically): {}",
-                                    commit_err
-                                ),
-                                true,
-                            );
-                        }
-                        Err(wal_err) => {
-                            res.set_tx_id(id.clone());
-                            res.mark_semantic_rollback(
+                Ok(_) => match journal.discard(&id) {
+                    Ok(_) => {
+                        res.mark_semantic_rollback(
+                            format!("WAL COMMIT FAILED (rolled back atomically): {}", commit_err),
+                            true,
+                        );
+                    }
+                    Err(wal_err) => {
+                        res.set_tx_id(id.clone());
+                        res.mark_semantic_rollback(
                                 format!(
                                     "WAL COMMIT FAILED (files restored, but clearing WAL entry '{}' failed: {}). Inspect WAL before restarting: {}",
                                     id, wal_err, commit_err
                                 ),
                                 false,
                             );
-                        }
                     }
-                }
+                },
                 Err(restore_err) => {
                     let mark_suffix = match journal.mark_rollback_required(&id) {
                         Ok(()) => format!("Transaction '{}' retained for recovery.", id),
@@ -444,11 +459,13 @@ fn finalize_edit_tx<T: CommitOutcome>(
                     );
                 }
             }
+            index.invalidate_paths(snapshots.iter().map(|s| s.path.as_path()));
             index.sync_incremental();
             return err_json(&res);
         }
         res.set_tx_id(id);
     }
+    index.invalidate_paths(snapshots.iter().map(|s| s.path.as_path()));
     index.sync_incremental();
     ok_json(&res)
 }
@@ -483,7 +500,10 @@ fn preset_command(preset: &str) -> Option<(&'static str, &'static [&'static str]
     match preset {
         "cargo_check" => Some(("cargo", &["check", "--message-format=short"])),
         "cargo_test" => Some(("cargo", &["test"])),
-        "flutter_analyze" => Some(("flutter", &["analyze", "--no-fatal-infos", "--no-fatal-warnings"])),
+        "flutter_analyze" => Some((
+            "flutter",
+            &["analyze", "--no-fatal-infos", "--no-fatal-warnings"],
+        )),
         "dart_analyze" => Some(("dart", &["analyze"])),
         "tsc" => Some(("npx", &["tsc", "--noEmit"])),
         "pytest" => Some(("pytest", &["-q"])),
@@ -779,26 +799,25 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             .then_with(|| a.cmp(b))
     });
 
-    let per_file_hits: Vec<(&str, Vec<SearchHit>)> =
-        if file_keys.len() >= 64 {
-            file_keys
-                .par_iter()
-                .copied()
-                .filter_map(|rel| {
-                    let (content, _) = index.files.get(rel)?;
-                    scan_file_matches(rel, content, &re, context_lines)
-                })
-                .collect()
-        } else {
-            file_keys
-                .iter()
-                .copied()
-                .filter_map(|rel| {
-                    let (content, _) = index.files.get(rel)?;
-                    scan_file_matches(rel, content, &re, context_lines)
-                })
-                .collect()
-        };
+    let per_file_hits: Vec<(&str, Vec<SearchHit>)> = if file_keys.len() >= 64 {
+        file_keys
+            .par_iter()
+            .copied()
+            .filter_map(|rel| {
+                let (content, _) = index.files.get(rel)?;
+                scan_file_matches(rel, content, &re, context_lines)
+            })
+            .collect()
+    } else {
+        file_keys
+            .iter()
+            .copied()
+            .filter_map(|rel| {
+                let (content, _) = index.files.get(rel)?;
+                scan_file_matches(rel, content, &re, context_lines)
+            })
+            .collect()
+    };
 
     let mut matches = Vec::new();
     let mut matched_files: HashSet<&str> = HashSet::new();
@@ -843,7 +862,6 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
         "matches": matches
     }))
 }
-
 
 fn handle_list_files(args: &Value, index: &WorkspaceIndex) -> Value {
     let dir_arg = args
@@ -937,7 +955,11 @@ fn handle_git_status(args: &Value, index: &WorkspaceIndex) -> Value {
         .get("pathPrefix")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().replace('\\', "/"))
-        .map(|s| s.trim_start_matches("./").trim_start_matches('/').to_string())
+        .map(|s| {
+            s.trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_string()
+        })
         .filter(|s| !s.is_empty());
 
     let git_out = match run_command_with_timeout(
@@ -968,10 +990,7 @@ fn handle_git_status(args: &Value, index: &WorkspaceIndex) -> Value {
             continue;
         }
         let xy = &line[..2];
-        let raw_path = line[3..]
-            .trim()
-            .trim_matches('"')
-            .replace('\\', "/");
+        let raw_path = line[3..].trim().trim_matches('"').replace('\\', "/");
         if let Some(ref pfx) = prefix {
             let matches_pfx = raw_path.starts_with(pfx.as_str())
                 || raw_path
@@ -1176,11 +1195,7 @@ fn validate_xml_well_formed(source: &str, require_plist_root: bool) -> Vec<Value
 
         advance(&mut i, &mut line, &mut col, 1);
         let name_start = i;
-        while i < len
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
             advance(&mut i, &mut line, &mut col, 1);
         }
         let tag_name = &source[name_start..i];
@@ -1401,18 +1416,52 @@ fn handle_tool_call(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let mut items = index.context_items();
-            let mut seeds: Vec<String> = vec![target.to_string()];
+            let mut extra_raw_seeds: Vec<String> = Vec::new();
             if let Some(extra) = args.get("seedFiles").and_then(|v| v.as_array()) {
                 for e in extra.iter().filter_map(|v| v.as_str()) {
-                    if !seeds.iter().any(|s| s == e) {
-                        seeds.push(e.to_string());
+                    if e != target && !extra_raw_seeds.iter().any(|s| s == e) {
+                        extra_raw_seeds.push(e.to_string());
                     }
                 }
             }
+
+            let mut batch_inputs: Vec<&str> = Vec::with_capacity(1 + extra_raw_seeds.len());
+            batch_inputs.push(target);
+            for s in &extra_raw_seeds {
+                batch_inputs.push(s.as_str());
+            }
+            let mut admitted = index.admit_explicit_files_batch(&batch_inputs).into_iter();
+            let target_norm = match admitted.next() {
+                Some(Ok(norm)) => norm,
+                Some(Err(ExplicitFileError::Security(msg)))
+                | Some(Err(ExplicitFileError::Ineligible(msg))) => {
+                    return err_text(msg);
+                }
+                None => return err_text("Missing required argument: targetFile"),
+            };
+
+            let mut seeds: Vec<String> = Vec::with_capacity(1 + extra_raw_seeds.len());
+            seeds.push(target_norm);
+            let mut omitted_seeds: Vec<Value> = Vec::new();
+            for (raw_seed, res) in extra_raw_seeds.iter().zip(admitted) {
+                match res {
+                    Ok(norm) => {
+                        if !seeds.iter().any(|s| s == &norm) {
+                            seeds.push(norm);
+                        }
+                    }
+                    Err(ExplicitFileError::Security(msg)) => return err_text(msg),
+                    Err(ExplicitFileError::Ineligible(msg)) => {
+                        omitted_seeds.push(json!({ "file": raw_seed, "reason": msg }));
+                    }
+                }
+            }
+
+            let mut items = index.context_items();
             if exclude_tests {
                 items.retain(|rel, _| seeds.iter().any(|s| s == rel) || !is_test_path(rel));
             }
+            let effective_target = seeds[0].as_str();
             let graph = index.dependency_graph();
             let report = if let Some(cap) = args.get("hopCap").and_then(|v| v.as_u64()) {
                 let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
@@ -1421,9 +1470,28 @@ fn handle_tool_call(
                 let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
                 graph.pack_context_hop1(&seeds, &items, budget, 3, first_only)
             } else {
-                graph.pack_context(target, &items, budget)
+                graph.pack_context(effective_target, &items, budget)
             };
-            ok_json(&report)
+
+            let included: HashSet<&str> = report.slices.iter().map(|s| s.file.as_str()).collect();
+            for sf in &seeds {
+                if !included.contains(sf.as_str()) {
+                    omitted_seeds.push(json!({
+                        "file": sf,
+                        "reason": "Omitted because token budget was exhausted before this seed could be included"
+                    }));
+                }
+            }
+
+            if omitted_seeds.is_empty() {
+                ok_json(&report)
+            } else {
+                let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("omittedSeeds".to_string(), json!(omitted_seeds));
+                }
+                ok_json(&val)
+            }
         }
         "storm_ast_symbols" => {
             let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
@@ -1551,7 +1619,8 @@ fn handle_tool_call(
                 }
             };
 
-            let prepared_tx_id = match prepare_wal_tx("storm_edit_tx", dry_run, &snapshots, journal) {
+            let prepared_tx_id = match prepare_wal_tx("storm_edit_tx", dry_run, &snapshots, journal)
+            {
                 Ok(id) => id,
                 Err(err_val) => return err_val,
             };
@@ -1818,10 +1887,7 @@ fn handle_tool_call(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(6000)
                 .clamp(256, 32_000) as usize;
-            let hop_cap = args
-                .get("hopCap")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3) as usize;
+            let hop_cap = args.get("hopCap").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
             let first_only = args.get("seedFull").and_then(|v| v.as_str()) != Some("all");
             let exclude_tests = args
                 .get("excludeTests")
@@ -1844,13 +1910,20 @@ fn handle_tool_call(
                 Err(e) => return err_text(format!("Failed to execute git: {}", e)),
             };
 
+            let raw_modified: Vec<String> = git_out
+                .lines()
+                .filter(|line| line.len() > 3)
+                .map(|line| line[3..].trim().replace('\\', "/"))
+                .collect();
+            let mod_refs: Vec<&str> = raw_modified.iter().map(|s| s.as_str()).collect();
             let mut modified: Vec<String> = Vec::new();
-            for line in git_out.lines() {
-                if line.len() > 3 {
-                    let p = line[3..].trim().replace('\\', "/");
-                    if index.files.contains_key(&p) && !modified.contains(&p) {
-                        modified.push(p);
-                    }
+            for norm in index
+                .admit_explicit_files_batch(&mod_refs)
+                .into_iter()
+                .flatten()
+            {
+                if !modified.contains(&norm) {
+                    modified.push(norm);
                 }
             }
             if modified.is_empty() {
@@ -1868,11 +1941,19 @@ fn handle_tool_call(
             ok_json(&report)
         }
         "storm_edit_batch" => {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("commit");
-            let plan_id = args.get("planId").and_then(|v| v.as_str()).map(str::to_owned);
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("commit");
+            let plan_id = args
+                .get("planId")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
 
             if action == "repair" {
-                let Some(id) = plan_id.as_deref() else { return err_text("repair requires planId"); };
+                let Some(id) = plan_id.as_deref() else {
+                    return err_text("repair requires planId");
+                };
                 let Some(operation_id) = args.get("operationId").and_then(Value::as_u64) else {
                     return err_text("repair requires numeric operationId (zero-based)");
                 };
@@ -1882,16 +1963,28 @@ fn handle_tool_call(
                 let replacement_new_text = args.get("newText").and_then(|v| v.as_str());
                 let replacement_old_text = args.get("oldText").and_then(|v| v.as_str());
                 let replacement_file_path = args.get("filePath").and_then(|v| v.as_str());
-                if replacement_new_text.is_none() && replacement_old_text.is_none() && replacement_file_path.is_none() {
-                    return err_text("repair requires at least one of newText, oldText, or filePath");
+                if replacement_new_text.is_none()
+                    && replacement_old_text.is_none()
+                    && replacement_file_path.is_none()
+                {
+                    return err_text(
+                        "repair requires at least one of newText, oldText, or filePath",
+                    );
                 }
                 let mut plans = match batch_plan_store().lock() {
                     Ok(guard) => guard,
-                    Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
+                    Err(_) => {
+                        return err_text("Batch repair plan store is unavailable (lock poisoned)")
+                    }
                 };
                 prune_batch_repair_plans(&mut plans);
-                let Some(plan) = plans.get_mut(id) else { return err_text("Unknown or expired planId; create a new preview"); };
-                if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                let Some(plan) = plans.get_mut(id) else {
+                    return err_text("Unknown or expired planId; create a new preview");
+                };
+                if let Err(e) = batch_plan_files_unchanged(plan) {
+                    plans.remove(id);
+                    return err_text(e);
+                }
                 if plan.edits.get(op_index).is_none() {
                     return err_text("operationId is outside this plan");
                 }
@@ -1905,25 +1998,54 @@ fn handle_tool_call(
                     }
                 }
                 if let Some(old_text) = replacement_old_text {
-                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["oldText"] = Value::String(old_text.to_string()); }
+                    if let Some(edit) = plan.edits.get_mut(op_index) {
+                        edit["oldText"] = Value::String(old_text.to_string());
+                    }
                 }
                 if let Some(file_path) = replacement_file_path {
-                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["filePath"] = Value::String(file_path.to_string()); }
+                    if let Some(edit) = plan.edits.get_mut(op_index) {
+                        edit["filePath"] = Value::String(file_path.to_string());
+                    }
                 }
                 if let Some(new_text) = replacement_new_text {
-                    if let Some(edit) = plan.edits.get_mut(op_index) { edit["newText"] = Value::String(new_text.to_string()); }
+                    if let Some(edit) = plan.edits.get_mut(op_index) {
+                        edit["newText"] = Value::String(new_text.to_string());
+                    }
                 }
 
                 let mut repair_items = Vec::with_capacity(plan.edits.len());
                 let mut refreshed_hashes = BTreeMap::new();
                 for (i, entry) in plan.edits.iter().enumerate() {
-                    let Some(rel) = entry.get("filePath").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no filePath", i)); };
-                    let Some(old_text) = entry.get("oldText").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no oldText", i)); };
-                    let Some(new_text) = entry.get("newText").and_then(Value::as_str) else { return err_text(format!("Plan operation #{} has no newText", i)); };
-                    let path = match index.resolve_safe(rel) { Ok(path) => path, Err(e) => return err_text(format!("Plan operation #{} path rejected: {}", i, e)) };
-                    let bytes = match fs::read(&path) { Ok(bytes) => bytes, Err(e) => return err_text(format!("Plan operation #{} cannot read '{}': {}", i, rel, e)) };
+                    let Some(rel) = entry.get("filePath").and_then(Value::as_str) else {
+                        return err_text(format!("Plan operation #{} has no filePath", i));
+                    };
+                    let Some(old_text) = entry.get("oldText").and_then(Value::as_str) else {
+                        return err_text(format!("Plan operation #{} has no oldText", i));
+                    };
+                    let Some(new_text) = entry.get("newText").and_then(Value::as_str) else {
+                        return err_text(format!("Plan operation #{} has no newText", i));
+                    };
+                    let path = match index.resolve_safe(rel) {
+                        Ok(path) => path,
+                        Err(e) => {
+                            return err_text(format!("Plan operation #{} path rejected: {}", i, e))
+                        }
+                    };
+                    let bytes = match fs::read(&path) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            return err_text(format!(
+                                "Plan operation #{} cannot read '{}': {}",
+                                i, rel, e
+                            ))
+                        }
+                    };
                     refreshed_hashes.insert(path.clone(), content_fingerprint(&bytes));
-                    repair_items.push(BatchEditItem { path, old_text: old_text.to_string(), new_text: new_text.to_string() });
+                    repair_items.push(BatchEditItem {
+                        path,
+                        old_text: old_text.to_string(),
+                        new_text: new_text.to_string(),
+                    });
                 }
                 plan.file_hashes = refreshed_hashes;
                 let validation = apply_transactional_batch(&repair_items, plan.verify_syntax, true);
@@ -1940,11 +2062,20 @@ fn handle_tool_call(
                 if let Some(id) = plan_id.as_deref() {
                     let mut plans = match batch_plan_store().lock() {
                         Ok(guard) => guard,
-                        Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
+                        Err(_) => {
+                            return err_text(
+                                "Batch repair plan store is unavailable (lock poisoned)",
+                            )
+                        }
                     };
                     prune_batch_repair_plans(&mut plans);
-                    let Some(plan) = plans.get(id) else { return err_text("Unknown or expired planId; create a new preview"); };
-                    if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                    let Some(plan) = plans.get(id) else {
+                        return err_text("Unknown or expired planId; create a new preview");
+                    };
+                    if let Err(e) = batch_plan_files_unchanged(plan) {
+                        plans.remove(id);
+                        return err_text(e);
+                    }
                     Value::Array(plan.edits.clone())
                 } else {
                     args.get("edits").cloned().unwrap_or(Value::Null)
@@ -1956,13 +2087,18 @@ fn handle_tool_call(
             let Some(arr) = edits_value.as_array() else {
                 return err_text("Missing required argument: edits (array), or planId for commit");
             };
-            if arr.is_empty() { return err_text("Batch edits cannot be empty"); }
+            if arr.is_empty() {
+                return err_text("Batch edits cannot be empty");
+            }
 
             let mode = match parse_verify_mode(args) {
                 Ok(m) => m,
                 Err(e) => return err_text(e),
             };
-            let dry_run = args.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dry_run = args
+                .get("dryRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut items = Vec::with_capacity(arr.len());
             let mut snapshots = Vec::with_capacity(arr.len());
             let mut plan_hashes = BTreeMap::new();
@@ -1988,26 +2124,57 @@ fn handle_tool_call(
                 plan_hashes.insert(abs.clone(), content_fingerprint(&bytes));
                 let snap = match JournalFileSnapshot::present_from_disk(abs.clone()) {
                     Ok(s) => s,
-                    Err(e) => return err_text(format!("WAL SNAPSHOT FAILED (zero workspace files modified): Edit #{} '{}': {}", i, rel, e)),
+                    Err(e) => return err_text(format!(
+                        "WAL SNAPSHOT FAILED (zero workspace files modified): Edit #{} '{}': {}",
+                        i, rel, e
+                    )),
                 };
                 snapshots.push(snap);
-                items.push(BatchEditItem { path: abs, old_text: old_text.to_string(), new_text: new_text.to_string() });
+                items.push(BatchEditItem {
+                    path: abs,
+                    old_text: old_text.to_string(),
+                    new_text: new_text.to_string(),
+                });
             }
 
             if action == "preview" {
-                if arr.len() > MAX_BATCH_PLAN_EDITS { return err_text(format!("Batch plan exceeds the {}-operation limit", MAX_BATCH_PLAN_EDITS)); }
-                let plan_bytes = serde_json::to_vec(arr).map(|bytes| bytes.len()).unwrap_or(usize::MAX);
-                if plan_bytes > MAX_BATCH_PLAN_BYTES { return err_text(format!("Batch plan exceeds the {}-byte storage limit", MAX_BATCH_PLAN_BYTES)); }
+                if arr.len() > MAX_BATCH_PLAN_EDITS {
+                    return err_text(format!(
+                        "Batch plan exceeds the {}-operation limit",
+                        MAX_BATCH_PLAN_EDITS
+                    ));
+                }
+                let plan_bytes = serde_json::to_vec(arr)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(usize::MAX);
+                if plan_bytes > MAX_BATCH_PLAN_BYTES {
+                    return err_text(format!(
+                        "Batch plan exceeds the {}-byte storage limit",
+                        MAX_BATCH_PLAN_BYTES
+                    ));
+                }
                 let preview = apply_transactional_batch(&items, mode != VerifyMode::None, true);
                 let compact_preview = compact_batch_preview(
                     &preview,
-                    args.get("includeDiff").and_then(Value::as_bool).unwrap_or(false),
+                    args.get("includeDiff")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 );
-                let id = format!("batch-plan-{:016x}", NEXT_BATCH_PLAN_ID.fetch_add(1, Ordering::Relaxed));
-                let plan = BatchRepairPlan { edits: arr.clone(), file_hashes: plan_hashes, verify_syntax: mode != VerifyMode::None, created_at: Instant::now() };
+                let id = format!(
+                    "batch-plan-{:016x}",
+                    NEXT_BATCH_PLAN_ID.fetch_add(1, Ordering::Relaxed)
+                );
+                let plan = BatchRepairPlan {
+                    edits: arr.clone(),
+                    file_hashes: plan_hashes,
+                    verify_syntax: mode != VerifyMode::None,
+                    created_at: Instant::now(),
+                };
                 let mut plans = match batch_plan_store().lock() {
                     Ok(guard) => guard,
-                    Err(_) => return err_text("Batch repair plan store is unavailable (lock poisoned)"),
+                    Err(_) => {
+                        return err_text("Batch repair plan store is unavailable (lock poisoned)")
+                    }
                 };
                 prune_batch_repair_plans(&mut plans);
                 plans.insert(id.clone(), plan);
@@ -2020,24 +2187,46 @@ fn handle_tool_call(
                 }));
             }
 
-            if action != "commit" { return err_text("action must be one of: preview, repair, commit"); }
+            if action != "commit" {
+                return err_text("action must be one of: preview, repair, commit");
+            }
             if let Some(id) = plan_id.as_deref() {
                 if let Ok(mut plans) = batch_plan_store().lock() {
                     if let Some(plan) = plans.get(id) {
-                        if let Err(e) = batch_plan_files_unchanged(plan) { plans.remove(id); return err_text(e); }
+                        if let Err(e) = batch_plan_files_unchanged(plan) {
+                            plans.remove(id);
+                            return err_text(e);
+                        }
                     }
                 }
             }
 
-            let prepared_tx_id = match prepare_wal_tx("storm_edit_batch", dry_run, &snapshots, journal) {
-                Ok(id) => id,
-                Err(err_val) => return err_val,
-            };
+            let prepared_tx_id =
+                match prepare_wal_tx("storm_edit_batch", dry_run, &snapshots, journal) {
+                    Ok(id) => id,
+                    Err(err_val) => return err_val,
+                };
             let res = apply_transactional_batch(&items, mode != VerifyMode::None, dry_run);
-            let output = finalize_edit_tx("storm_edit_batch", res, mode, args, snapshots, prepared_tx_id, index, journal);
+            let output = finalize_edit_tx(
+                "storm_edit_batch",
+                res,
+                mode,
+                args,
+                snapshots,
+                prepared_tx_id,
+                index,
+                journal,
+            );
             if let Some(id) = plan_id {
-                if !dry_run && !output.get("isError").and_then(Value::as_bool).unwrap_or(false) {
-                    if let Ok(mut plans) = batch_plan_store().lock() { plans.remove(&id); }
+                if !dry_run
+                    && !output
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    if let Ok(mut plans) = batch_plan_store().lock() {
+                        plans.remove(&id);
+                    }
                 }
             }
             output
@@ -2046,6 +2235,7 @@ fn handle_tool_call(
             let tx_id = args.get("txId").and_then(|v| v.as_str());
             let res = journal.undo(tx_id);
             if res.undone {
+                index.invalidate_all_stamps();
                 index.sync_incremental();
                 ok_json(&res)
             } else {
@@ -2163,7 +2353,9 @@ fn handle_tool_call(
                 return err_text(format!("Directory does not exist: '{}'", p));
             }
             index.set_root(new_root);
-            if let Ok(mut plans) = batch_plan_store().lock() { plans.clear(); }
+            if let Ok(mut plans) = batch_plan_store().lock() {
+                plans.clear();
+            }
             *journal = EditJournal::for_workspace(&index.canonical_root);
             let wal_error = journal.ensure_write_allowed().err();
             let wal_locked = wal_error.is_some();
@@ -2258,7 +2450,9 @@ fn main() {
                     jsonrpc: "2.0",
                     id: Value::Null,
                     result: None,
-                    error: Some(json!({ "code": -32700, "message": format!("Parse error: {}", e) })),
+                    error: Some(
+                        json!({ "code": -32700, "message": format!("Parse error: {}", e) }),
+                    ),
                 };
                 if let Ok(s) = serde_json::to_string(&err_resp) {
                     let _ = writeln!(stdout, "{}", s);
@@ -2375,7 +2569,9 @@ fn dispatch_jsonrpc_request(
                     jsonrpc: "2.0",
                     id: req_id,
                     result: None,
-                    error: Some(json!({ "code": -32002, "message": format!("Unknown resource: {}", uri) })),
+                    error: Some(
+                        json!({ "code": -32002, "message": format!("Unknown resource: {}", uri) }),
+                    ),
                 })
             }
         }
@@ -2421,7 +2617,9 @@ fn dispatch_jsonrpc_request(
                     jsonrpc: "2.0",
                     id: req_id,
                     result: None,
-                    error: Some(json!({ "code": -32602, "message": format!("Unknown prompt: {}", p_name) })),
+                    error: Some(
+                        json!({ "code": -32602, "message": format!("Unknown prompt: {}", p_name) }),
+                    ),
                 })
             }
         }
@@ -2429,7 +2627,9 @@ fn dispatch_jsonrpc_request(
             jsonrpc: "2.0",
             id: req_id,
             result: None,
-            error: Some(json!({ "code": -32601, "message": format!("Method not found: {}", unknown) })),
+            error: Some(
+                json!({ "code": -32601, "message": format!("Method not found: {}", unknown) }),
+            ),
         }),
     }
 }
@@ -2446,8 +2646,12 @@ mod tests {
         let target = tmp.join("target.rs");
         fs::write(&target, "before").unwrap();
         let plan = BatchRepairPlan {
-            edits: vec![json!({ "filePath": "target.rs", "oldText": "before", "newText": "after" })],
-            file_hashes: [(target.clone(), content_fingerprint(b"before"))].into_iter().collect(),
+            edits: vec![
+                json!({ "filePath": "target.rs", "oldText": "before", "newText": "after" }),
+            ],
+            file_hashes: [(target.clone(), content_fingerprint(b"before"))]
+                .into_iter()
+                .collect(),
             verify_syntax: true,
             created_at: Instant::now(),
         };
@@ -2562,6 +2766,151 @@ mod tests {
             serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["totalMatches"], 1);
         assert_eq!(payload["matches"][0]["file"], "src/auth.rs");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_pack_context_admits_src_bin_and_build_seeds_with_clear_omissions() {
+        let tmp = std::env::temp_dir().join("storm_pack_src_bin_build_seeds");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src/bin/bat")).unwrap();
+        fs::create_dir_all(tmp.join("build")).unwrap();
+        fs::create_dir_all(tmp.join("tests")).unwrap();
+
+        fs::write(tmp.join(".gitignore"), "build/ignored.rs\n").unwrap();
+        fs::write(tmp.join("src/lib.rs"), "pub fn shared_api() -> i32 { 7 }\n").unwrap();
+        fs::write(
+            tmp.join("src/bin/bat/main.rs"),
+            "use crate::shared_api;\nfn main() { let _ = shared_api(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/bin/bat/app.rs"),
+            "pub fn run_app() -> i32 { 10 }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("build/syntax_mapping.rs"),
+            "pub fn generated_map() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("build/ignored.rs"), "pub fn secret_gen() {}\n").unwrap();
+        fs::write(
+            tmp.join("tests/integration_tests.rs"),
+            "use crate::shared_api;\n#[test] fn t() { assert_eq!(shared_api(), 7); }\n",
+        )
+        .unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        // 1. Single seed inside src/bin/
+        let single_res = handle_tool_call(
+            "storm_pack_context",
+            &json!({
+                "targetFile": "src/bin/bat/main.rs",
+                "budgetTokens": 2000
+            }),
+            &mut index,
+            &mut journal,
+        );
+        let single_v: Value =
+            serde_json::from_str(single_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let single_files: Vec<&str> = single_v["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["file"].as_str().unwrap())
+            .collect();
+        assert!(single_files.contains(&"src/bin/bat/main.rs"));
+
+        // 2. Multi-seed combining src/bin/ and build/, with excludeTests and hopCap
+        for budget in [2000u64, 4000, 8000] {
+            for hop_cap in [0u64, 1, 3] {
+                let res = handle_tool_call(
+                    "storm_pack_context",
+                    &json!({
+                        "targetFile": "build/syntax_mapping.rs",
+                        "seedFiles": ["src/bin/bat/main.rs", "src/bin/bat/app.rs"],
+                        "budgetTokens": budget,
+                        "hopCap": hop_cap,
+                        "excludeTests": true
+                    }),
+                    &mut index,
+                    &mut journal,
+                );
+                let v: Value =
+                    serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+                let files: Vec<&str> = v["slices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["file"].as_str().unwrap())
+                    .collect();
+                assert!(files.contains(&"build/syntax_mapping.rs"));
+                assert!(files.contains(&"src/bin/bat/main.rs"));
+                assert!(files.contains(&"src/bin/bat/app.rs"));
+                assert!(!files.contains(&"tests/integration_tests.rs"));
+            }
+        }
+
+        // 3. Missing and gitignored seeds report explicit omission reasons instead of silent drop.
+        let omitted_res = handle_tool_call(
+            "storm_pack_context",
+            &json!({
+                "targetFile": "src/bin/bat/main.rs",
+                "seedFiles": ["build/missing.rs", "build/ignored.rs"],
+                "budgetTokens": 2000,
+                "hopCap": 1
+            }),
+            &mut index,
+            &mut journal,
+        );
+        let omitted_v: Value =
+            serde_json::from_str(omitted_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let omissions = omitted_v["omittedSeeds"].as_array().unwrap();
+        assert_eq!(omissions.len(), 2);
+
+        // 4. Budget too small to fit all explicit seeds reports omittedSeeds cleanly.
+        let mut big_seeds = Vec::new();
+        for i in 0..40 {
+            let rel = format!("src/bin/bat/extra_{}.rs", i);
+            let body = format!(
+                "pub fn extra_seed_with_a_fairly_long_descriptive_name_{}(alpha: usize, beta: usize, gamma: usize) -> usize {{ alpha + beta + gamma }}\n",
+                i
+            );
+            fs::write(tmp.join(&rel), body).unwrap();
+            big_seeds.push(rel);
+        }
+        index.sync_incremental();
+        let tight_res = handle_tool_call(
+            "storm_pack_context",
+            &json!({
+                "targetFile": "src/bin/bat/main.rs",
+                "seedFiles": big_seeds,
+                "budgetTokens": 256,
+                "hopCap": 0
+            }),
+            &mut index,
+            &mut journal,
+        );
+        let tight_v: Value =
+            serde_json::from_str(tight_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(tight_v["used_tokens"].as_u64().unwrap() <= 256);
+        assert!(!tight_v["omittedSeeds"].as_array().unwrap().is_empty());
+
+        // 5. Path traversal is still rejected as a tool error.
+        let trav = handle_tool_call(
+            "storm_pack_context",
+            &json!({
+                "targetFile": "../outside.rs",
+                "budgetTokens": 2000
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(trav["isError"], true);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2727,7 +3076,10 @@ mod tests {
         let cargo_body: Value =
             serde_json::from_str(cargo_only["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(cargo_body["manifestCount"].as_u64(), Some(1));
-        assert_eq!(cargo_body["manifests"][0]["name"].as_str(), Some("demo_app"));
+        assert_eq!(
+            cargo_body["manifests"][0]["name"].as_str(),
+            Some("demo_app")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2781,7 +3133,11 @@ mod tests {
 
         // Running storm_undo with the retained tx_id recovers disk state cleanly.
         let u = journal.undo(Some(tx_id));
-        assert!(u.undone, "expected retained tx_id to undo cleanly: {}", u.message);
+        assert!(
+            u.undone,
+            "expected retained tx_id to undo cleanly: {}",
+            u.message
+        );
         assert!(src.is_file() && !dst.exists());
 
         let _ = fs::remove_dir_all(&tmp);
@@ -2801,7 +3157,9 @@ mod tests {
         let mut index = WorkspaceIndex::new(tmp.clone());
         let mut journal = EditJournal::with_storage(wal_path);
         let snap = JournalFileSnapshot::present_from_disk(target.clone()).unwrap();
-        let tx_id = journal.prepare("storm_edit_tx", vec![snap.clone()]).unwrap();
+        let tx_id = journal
+            .prepare("storm_edit_tx", vec![snap.clone()])
+            .unwrap();
 
         // Simulate successful file mutation, then make WAL storage unwritable before commit().
         fs::write(&target, "pub fn x() -> i32 { 99 }\n").unwrap();
@@ -3003,10 +3361,22 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("supabase/migrations")).unwrap();
         fs::create_dir_all(tmp.join("ios/Runner")).unwrap();
-        fs::write(tmp.join("supabase/migrations/20261129_init.sql"), "SELECT 1;\n").unwrap();
-        fs::write(tmp.join("supabase/migrations/20261201_rls.sql"), "SELECT 2;\n").unwrap();
+        fs::write(
+            tmp.join("supabase/migrations/20261129_init.sql"),
+            "SELECT 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("supabase/migrations/20261201_rls.sql"),
+            "SELECT 2;\n",
+        )
+        .unwrap();
         fs::write(tmp.join("supabase/migrations/README.md"), "# notes\n").unwrap();
-        fs::write(tmp.join("ios/Runner/Info.plist"), "<plist><dict/></plist>\n").unwrap();
+        fs::write(
+            tmp.join("ios/Runner/Info.plist"),
+            "<plist><dict/></plist>\n",
+        )
+        .unwrap();
 
         let mut index = WorkspaceIndex::new(tmp.clone());
         let mut journal = EditJournal::new();
@@ -3078,7 +3448,11 @@ mod tests {
 "#,
         )
         .unwrap();
-        fs::write(tmp.join("app_en.arb"), r#"{"@@locale": "en", "hello": "Hi"}"#).unwrap();
+        fs::write(
+            tmp.join("app_en.arb"),
+            r#"{"@@locale": "en", "hello": "Hi"}"#,
+        )
+        .unwrap();
         fs::write(tmp.join("broken.json"), r#"{"a": 1, }"#).unwrap();
 
         let mut index = WorkspaceIndex::new(tmp.clone());
@@ -3297,6 +3671,343 @@ mod tests {
             fs::read_to_string(&file_a).unwrap(),
             "pub fn alpha() -> i32 { 1 }\n"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_search_code_reflects_edits_creates_renames_deletes_and_failed_writes_in_same_session()
+    {
+        let tmp = std::env::temp_dir().join("storm_search_sync_9step");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"search_sync_demo\"\nversion = \"0.9.9\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/lib.rs"),
+            "pub fn version_tag() -> &'static str { \"0.9.9\" }\npub fn stable_fn() -> i32 { 10 }\n",
+        )
+        .unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::with_storage(tmp.join(".storm-wal.json"));
+
+        let search = |idx: &mut WorkspaceIndex, j: &mut EditJournal, q: &str| -> Vec<String> {
+            let resp = handle_tool_call("storm_search_code", &json!({ "query": q }), idx, j);
+            let body: Value =
+                serde_json::from_str(resp["content"][0]["text"].as_str().unwrap()).unwrap();
+            body["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["file"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // 1. Initial search finds "0.9.9"
+        let m1 = search(&mut index, &mut journal, "0.9.9");
+        assert!(
+            m1.contains(&"src/lib.rs".to_string()),
+            "Step 1 failed: {:?}",
+            m1
+        );
+
+        // 2. Same-length storm_edit_tx ("0.9.9" -> "1.0.0", both 5 bytes, same mtime tick)
+        let edit_resp = handle_tool_call(
+            "storm_edit_tx",
+            &json!({
+                "filePath": "src/lib.rs",
+                "oldText": "\"0.9.9\"",
+                "newText": "\"1.0.0\"",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(
+            edit_resp.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // 3. Immediate search finds "1.0.0" and no longer finds "0.9.9"
+        let m3_new = search(&mut index, &mut journal, "1.0.0");
+        let m3_old = search(&mut index, &mut journal, "0.9.9");
+        assert!(
+            m3_new.contains(&"src/lib.rs".to_string()),
+            "Step 3 new failed: {:?}",
+            m3_new
+        );
+        assert!(m3_old.is_empty(), "Step 3 old must be empty: {:?}", m3_old);
+
+        // 4. storm_create_file -> immediate search finds new symbol
+        let create_resp = handle_tool_call(
+            "storm_create_file",
+            &json!({
+                "filePath": "src/extra.rs",
+                "content": "pub fn freshly_created_marker() -> i32 { 77 }\n",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(
+            create_resp.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let m4 = search(&mut index, &mut journal, "freshly_created_marker");
+        assert_eq!(m4, vec!["src/extra.rs".to_string()]);
+
+        // 5. storm_rename_file -> old path disappears, new path appears
+        let rename_resp = handle_tool_call(
+            "storm_rename_file",
+            &json!({
+                "fromPath": "src/extra.rs",
+                "toPath": "src/renamed.rs",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(
+            rename_resp.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let m5 = search(&mut index, &mut journal, "freshly_created_marker");
+        assert_eq!(m5, vec!["src/renamed.rs".to_string()]);
+
+        // 6. storm_delete_file -> deleted path disappears
+        let del_resp = handle_tool_call(
+            "storm_delete_file",
+            &json!({ "filePath": "src/renamed.rs", "verify": "syntax" }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(
+            del_resp.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let m6 = search(&mut index, &mut journal, "freshly_created_marker");
+        assert!(m6.is_empty(), "Step 6 deleted file still indexed: {:?}", m6);
+
+        // 7. storm_edit_symbol -> new symbol body appears, old disappears
+        let sym_resp = handle_tool_call(
+            "storm_edit_symbol",
+            &json!({
+                "filePath": "src/lib.rs",
+                "symbolName": "stable_fn",
+                "newSource": "pub fn stable_fn() -> i32 { 999 }",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(
+            sym_resp.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let m7 = search(&mut index, &mut journal, "999");
+        assert_eq!(m7, vec!["src/lib.rs".to_string()]);
+
+        // 8. Failed write (verify: "check" rollback on type error) -> index reflects clean rolled-back state
+        let fail_resp = handle_tool_call(
+            "storm_edit_tx",
+            &json!({
+                "filePath": "src/lib.rs",
+                "oldText": "pub fn stable_fn() -> i32 { 999 }",
+                "newText": "pub fn stable_fn() -> i32 { \"broken_type_marker\" }",
+                "verify": "check"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(
+            fail_resp.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let m8_broken = search(&mut index, &mut journal, "broken_type_marker");
+        let m8_clean = search(&mut index, &mut journal, "999");
+        assert!(
+            m8_broken.is_empty(),
+            "Step 8 failed write leaked into index: {:?}",
+            m8_broken
+        );
+        assert_eq!(m8_clean, vec!["src/lib.rs".to_string()]);
+
+        // 9. storm_undo -> search reflects undone state (reverts step 7 back to 10)
+        let undo_resp = handle_tool_call("storm_undo", &json!({}), &mut index, &mut journal);
+        assert_ne!(
+            undo_resp.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let m9_old = search(&mut index, &mut journal, "999");
+        let m9_restored = search(&mut index, &mut journal, "10");
+        assert!(
+            m9_old.is_empty(),
+            "Step 9 undo failed to clear 999: {:?}",
+            m9_old
+        );
+        assert_eq!(m9_restored, vec!["src/lib.rs".to_string()]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_pack_context_enforces_mandatory_target_file_and_routes_on_valid_seed_count() {
+        let tmp = std::env::temp_dir().join("storm_target_file_policy");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("src/a.rs"), "pub fn alpha_fn() -> i32 { 1 }\n").unwrap();
+        fs::write(tmp.join("src/b.rs"), "pub fn beta_fn() -> i32 { 2 }\n").unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        // 1. Single valid targetFile -> uses single-seed pack_context (no omittedSeeds)
+        let r1 = handle_tool_call(
+            "storm_pack_context",
+            &json!({ "targetFile": "src/a.rs", "budgetTokens": 2000 }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(r1.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let b1: Value = serde_json::from_str(r1["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(b1.get("omittedSeeds").is_none());
+        assert_eq!(b1["slices"][0]["file"].as_str(), Some("src/a.rs"));
+
+        // 2. Valid targetFile + ineligible extra seed -> drops extra in omittedSeeds, routes via single-seed pack_context (seeds.len() == 1)
+        let r2 = handle_tool_call(
+            "storm_pack_context",
+            &json!({
+                "targetFile": "src/a.rs",
+                "seedFiles": ["src/missing.rs"],
+                "budgetTokens": 2000
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(r2.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let b2: Value = serde_json::from_str(r2["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(b2["slices"][0]["file"].as_str(), Some("src/a.rs"));
+        assert_eq!(
+            b2["omittedSeeds"][0]["file"].as_str(),
+            Some("src/missing.rs")
+        );
+
+        // 3. Ineligible targetFile with valid extra seed -> MUST return explicit error, never silently fall back to extra seed
+        let r3 = handle_tool_call(
+            "storm_pack_context",
+            &json!({
+                "targetFile": "src/missing.rs",
+                "seedFiles": ["src/b.rs"],
+                "budgetTokens": 2000
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(r3.get("isError").and_then(|v| v.as_bool()), Some(true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_search_code_and_excluded_build_dir_sync_policy() {
+        let tmp = std::env::temp_dir().join("storm_build_dir_sync_policy");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("build")).unwrap();
+        fs::write(
+            tmp.join("src/moved_src.rs"),
+            "pub fn moved_symbol() -> i32 { 42 }\n",
+        )
+        .unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::with_storage(tmp.join(".storm-wal.json"));
+
+        let search = |idx: &mut WorkspaceIndex, j: &mut EditJournal, q: &str| -> Vec<String> {
+            let resp = handle_tool_call("storm_search_code", &json!({ "query": q }), idx, j);
+            let body: Value =
+                serde_json::from_str(resp["content"][0]["text"].as_str().unwrap()).unwrap();
+            body["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["file"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // 1. Creating a file inside build/ does NOT open build/ to general discovery
+        let c_resp = handle_tool_call(
+            "storm_create_file",
+            &json!({
+                "filePath": "build/gen_only.rs",
+                "content": "pub fn build_gen_secret() -> i32 { 11 }\n",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(c_resp.get("isError").and_then(|v| v.as_bool()), Some(true));
+        assert!(search(&mut index, &mut journal, "build_gen_secret").is_empty());
+
+        // 2. Renaming src/moved_src.rs -> build/moved_src.rs removes old path from general search without opening build/
+        let r_resp = handle_tool_call(
+            "storm_rename_file",
+            &json!({
+                "fromPath": "src/moved_src.rs",
+                "toPath": "build/moved_src.rs",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(r_resp.get("isError").and_then(|v| v.as_bool()), Some(true));
+        assert!(search(&mut index, &mut journal, "moved_symbol").is_empty());
+
+        // 3. Explicitly admitting build/moved_src.rs via storm_pack_context indexes it;
+        //    subsequent edit & delete stay synchronized in storm_search_code without opening build/gen_only.rs
+        let p_resp = handle_tool_call(
+            "storm_pack_context",
+            &json!({ "targetFile": "build/moved_src.rs", "budgetTokens": 2000 }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(p_resp.get("isError").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            search(&mut index, &mut journal, "moved_symbol"),
+            vec!["build/moved_src.rs".to_string()]
+        );
+        assert!(search(&mut index, &mut journal, "build_gen_secret").is_empty());
+
+        let e_resp = handle_tool_call(
+            "storm_edit_tx",
+            &json!({
+                "filePath": "build/moved_src.rs",
+                "oldText": "moved_symbol",
+                "newText": "edited_b_sym",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(e_resp.get("isError").and_then(|v| v.as_bool()), Some(true));
+        assert!(search(&mut index, &mut journal, "moved_symbol").is_empty());
+        assert_eq!(
+            search(&mut index, &mut journal, "edited_b_sym"),
+            vec!["build/moved_src.rs".to_string()]
+        );
+
+        let d_resp = handle_tool_call(
+            "storm_delete_file",
+            &json!({ "filePath": "build/moved_src.rs", "verify": "syntax" }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(d_resp.get("isError").and_then(|v| v.as_bool()), Some(true));
+        assert!(search(&mut index, &mut journal, "edited_b_sym").is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

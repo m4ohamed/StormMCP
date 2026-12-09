@@ -41,7 +41,11 @@ fn touches_vcs_metadata(path: &Path) -> bool {
     path.components().any(|component| match component {
         Component::Normal(segment) => segment
             .to_str()
-            .map(|name| PROTECTED.iter().any(|protected| name.eq_ignore_ascii_case(protected)))
+            .map(|name| {
+                PROTECTED
+                    .iter()
+                    .any(|protected| name.eq_ignore_ascii_case(protected))
+            })
             .unwrap_or(false),
         _ => false,
     })
@@ -55,7 +59,10 @@ pub fn is_test_path(rel: &str) -> bool {
     if parts.len() > 1 {
         for dir in &parts[..parts.len() - 1] {
             let lower = dir.to_ascii_lowercase();
-            if matches!(lower.as_str(), "test" | "tests" | "__tests__" | "spec" | "specs") {
+            if matches!(
+                lower.as_str(),
+                "test" | "tests" | "__tests__" | "spec" | "specs"
+            ) {
                 return true;
             }
         }
@@ -82,11 +89,18 @@ pub fn is_test_path(rel: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone)]
+pub enum ExplicitFileError {
+    Security(String),
+    Ineligible(String),
+}
+
 pub struct WorkspaceIndex {
     pub root: PathBuf,
     pub canonical_root: PathBuf,
     pub files: HashMap<String, (String, ParsedFile)>,
     pub file_stamps: HashMap<String, (SystemTime, u64, u64)>,
+    explicit_files: HashMap<String, PathBuf>,
     pub read_errors: Vec<String>,
     pub cached_graph: Option<CodeGraph>,
     pub index_generation: u64,
@@ -110,7 +124,10 @@ enum SyncJobOutcome {
         content: String,
         parsed: ParsedFile,
     },
-    Error { rel: String, message: String },
+    Error {
+        rel: String,
+        message: String,
+    },
 }
 
 impl WorkspaceIndex {
@@ -121,6 +138,7 @@ impl WorkspaceIndex {
             canonical_root,
             files: HashMap::new(),
             file_stamps: HashMap::new(),
+            explicit_files: HashMap::new(),
             read_errors: Vec::new(),
             cached_graph: None,
             index_generation: 0,
@@ -138,9 +156,25 @@ impl WorkspaceIndex {
         self.refresh();
     }
 
+    /// Clears cached file stamps for specific modified paths so the next incremental sync
+    /// re-reads and re-hashes them even when byte length and coarse `mtime` match.
+    pub fn invalidate_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        for p in paths {
+            let rel = self.relative_str(p);
+            self.file_stamps.remove(&rel);
+        }
+        self.cached_graph = None;
+    }
+
+    pub fn invalidate_all_stamps(&mut self) {
+        self.file_stamps.clear();
+        self.cached_graph = None;
+    }
+
     pub fn refresh(&mut self) {
         self.files.clear();
         self.file_stamps.clear();
+        self.explicit_files.clear();
         self.read_errors.clear();
         self.cached_graph = None;
         self.sync_incremental();
@@ -151,6 +185,32 @@ impl WorkspaceIndex {
         self.read_errors.clear();
         let mut found = Vec::new();
         collect_files(&self.canonical_root, &mut found, &mut self.read_errors);
+        if !self.explicit_files.is_empty() {
+            let mut seen: HashSet<PathBuf> = found.iter().cloned().collect();
+            let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+            let mut stale_explicit = Vec::new();
+            for (rel, abs) in &self.explicit_files {
+                if abs.is_file() && !has_symlink_component(&self.canonical_root, Path::new(rel)) {
+                    candidates.push((rel.clone(), abs.clone()));
+                } else {
+                    stale_explicit.push(rel.clone());
+                }
+            }
+            let check_paths: Vec<&Path> = candidates.iter().map(|(_, p)| p.as_path()).collect();
+            let allowed = non_gitignored_set(&self.canonical_root, &check_paths);
+            for (rel, abs) in candidates {
+                if allowed.contains(&abs) {
+                    if seen.insert(abs.clone()) {
+                        found.push(abs);
+                    }
+                } else {
+                    stale_explicit.push(rel);
+                }
+            }
+            for rel in stale_explicit {
+                self.explicit_files.remove(&rel);
+            }
+        }
 
         let mut active_rels: HashSet<String> = HashSet::with_capacity(found.len());
         let mut jobs: Vec<(String, PathBuf, SystemTime, u64, Option<u64>)> = Vec::new();
@@ -217,7 +277,8 @@ impl WorkspaceIndex {
                     byte_len,
                     content_hash,
                 } => {
-                    self.file_stamps.insert(rel, (mtime, byte_len, content_hash));
+                    self.file_stamps
+                        .insert(rel, (mtime, byte_len, content_hash));
                 }
                 SyncJobOutcome::Parsed {
                     rel,
@@ -228,7 +289,8 @@ impl WorkspaceIndex {
                     parsed,
                 } => {
                     self.files.insert(rel.clone(), (content, parsed));
-                    self.file_stamps.insert(rel, (mtime, byte_len, content_hash));
+                    self.file_stamps
+                        .insert(rel, (mtime, byte_len, content_hash));
                     parsed_count += 1;
                     changed = true;
                 }
@@ -449,6 +511,183 @@ impl WorkspaceIndex {
             .collect()
     }
 
+    /// Explicitly admits a single source file (e.g. from `targetFile` or `seedFiles`) even if
+    /// one of its ancestor directories is in `IGNORED_DIRS` (such as `build/`), while still
+    /// enforcing workspace root containment, VCS protection, symlink safety, `.gitignore`,
+    /// supported-language checks, and the 4 MiB file-size limit.
+    #[cfg(test)]
+    pub fn admit_explicit_file(&mut self, input: &str) -> Result<String, ExplicitFileError> {
+        self.admit_explicit_files_batch(&[input])
+            .into_iter()
+            .next()
+            .expect("single-item batch always returns one result")
+    }
+
+    /// Batch-admits explicit files while running at most ONE `.gitignore` walk across all
+    /// unindexed candidates instead of one `WalkBuilder` per file.
+    pub fn admit_explicit_files_batch(
+        &mut self,
+        inputs: &[&str],
+    ) -> Vec<Result<String, ExplicitFileError>> {
+        enum Pending {
+            Done(Result<String, ExplicitFileError>),
+            CheckGitignore {
+                rel: String,
+                abs: PathBuf,
+                mtime: SystemTime,
+                byte_len: u64,
+            },
+        }
+
+        let mut stages: Vec<Pending> = Vec::with_capacity(inputs.len());
+        let mut to_check: Vec<PathBuf> = Vec::new();
+
+        for &input in inputs {
+            let raw_rel_opt = {
+                let p = Path::new(input);
+                if p.is_absolute() {
+                    p.strip_prefix(&self.canonical_root)
+                        .or_else(|_| p.strip_prefix(&self.root))
+                        .ok()
+                        .map(|r| r.to_path_buf())
+                } else {
+                    Some(p.to_path_buf())
+                }
+            };
+            if let Some(ref rel_check) = raw_rel_opt {
+                if has_symlink_component(&self.canonical_root, rel_check) {
+                    if let Err(e) = self.resolve_safe(input) {
+                        stages.push(Pending::Done(Err(ExplicitFileError::Security(e))));
+                    } else {
+                        stages.push(Pending::Done(Err(ExplicitFileError::Security(format!(
+                            "Refusing symlink path component in '{}'",
+                            input
+                        )))));
+                    }
+                    continue;
+                }
+            }
+
+            let abs = match self.resolve_safe(input) {
+                Ok(p) => p,
+                Err(e) => {
+                    stages.push(Pending::Done(Err(ExplicitFileError::Security(e))));
+                    continue;
+                }
+            };
+            let rel = self.relative_str(&abs);
+            if has_symlink_component(&self.canonical_root, Path::new(&rel)) {
+                stages.push(Pending::Done(Err(ExplicitFileError::Security(format!(
+                    "Refusing symlink path component in '{}'",
+                    input
+                )))));
+                continue;
+            }
+            if self.files.contains_key(&rel) {
+                stages.push(Pending::Done(Ok(rel)));
+                continue;
+            }
+
+            let meta = match fs::metadata(&abs) {
+                Ok(m) => m,
+                Err(_) => {
+                    stages.push(Pending::Done(Err(ExplicitFileError::Ineligible(format!(
+                        "File '{}' does not exist",
+                        rel
+                    )))));
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                stages.push(Pending::Done(Err(ExplicitFileError::Ineligible(format!(
+                    "'{}' is not a regular file",
+                    rel
+                )))));
+                continue;
+            }
+            if SupportedLang::from_path(&abs) == SupportedLang::Unknown {
+                stages.push(Pending::Done(Err(ExplicitFileError::Ineligible(format!(
+                    "'{}' is not a supported source language file",
+                    rel
+                )))));
+                continue;
+            }
+            if meta.len() > MAX_INDEXED_SOURCE_FILE_BYTES {
+                stages.push(Pending::Done(Err(ExplicitFileError::Ineligible(format!(
+                    "'{}' exceeds {} byte indexing limit",
+                    rel, MAX_INDEXED_SOURCE_FILE_BYTES
+                )))));
+                continue;
+            }
+
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let byte_len = meta.len();
+            to_check.push(abs.clone());
+            stages.push(Pending::CheckGitignore {
+                rel,
+                abs,
+                mtime,
+                byte_len,
+            });
+        }
+
+        let allowed = if to_check.is_empty() {
+            HashSet::new()
+        } else {
+            let refs: Vec<&Path> = to_check.iter().map(|p| p.as_path()).collect();
+            non_gitignored_set(&self.canonical_root, &refs)
+        };
+
+        let mut results: Vec<Result<String, ExplicitFileError>> = Vec::with_capacity(stages.len());
+        let mut any_added = false;
+        for stage in stages {
+            match stage {
+                Pending::Done(r) => results.push(r),
+                Pending::CheckGitignore {
+                    rel,
+                    abs,
+                    mtime,
+                    byte_len,
+                } => {
+                    if !allowed.contains(&abs) {
+                        results.push(Err(ExplicitFileError::Ineligible(format!(
+                            "'{}' is excluded by .gitignore or hidden-file rules",
+                            rel
+                        ))));
+                        continue;
+                    }
+                    if self.files.contains_key(&rel) {
+                        results.push(Ok(rel));
+                        continue;
+                    }
+                    match fs::read_to_string(&abs) {
+                        Ok(content) => {
+                            let content_hash = fnv1a_64(content.as_bytes());
+                            let parsed = parse_source(&abs, &content);
+                            self.files.insert(rel.clone(), (content, parsed));
+                            self.file_stamps
+                                .insert(rel.clone(), (mtime, byte_len, content_hash));
+                            self.explicit_files.insert(rel.clone(), abs);
+                            any_added = true;
+                            results.push(Ok(rel));
+                        }
+                        Err(e) => {
+                            results.push(Err(ExplicitFileError::Ineligible(format!(
+                                "Failed to read '{}': {}",
+                                rel, e
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+        if any_added {
+            self.cached_graph = None;
+            self.index_generation += 1;
+        }
+        results
+    }
+
     pub fn discover_manifests(&self) -> Vec<crate::manifest::ProjectManifest> {
         crate::manifest::discover_manifests(&self.canonical_root, IGNORED_DIRS)
     }
@@ -652,6 +891,74 @@ fn extract_import_segments(import_stmt: &str) -> Vec<String> {
         .collect()
 }
 
+fn has_symlink_component(root: &Path, rel_path: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return true;
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cur.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
+fn non_gitignored_set(root: &Path, abs_files: &[&Path]) -> HashSet<PathBuf> {
+    if abs_files.is_empty() {
+        return HashSet::new();
+    }
+    let targets: HashSet<PathBuf> = abs_files.iter().map(|p| p.to_path_buf()).collect();
+    let mut ancestor_dirs: HashSet<PathBuf> = HashSet::new();
+    for t in &targets {
+        let mut cur = t.parent();
+        while let Some(dir) = cur {
+            if !ancestor_dirs.insert(dir.to_path_buf()) || dir == root {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
+    let targets_filter = targets.clone();
+    let walker = WalkBuilder::new(root)
+        .hidden(true)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .ignore(true)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let p = entry.path();
+            targets_filter.contains(p) || ancestor_dirs.contains(p)
+        })
+        .build();
+
+    let mut allowed = HashSet::new();
+    for entry in walker.flatten() {
+        if targets.contains(entry.path())
+            && entry
+                .file_type()
+                .is_some_and(|ft| ft.is_file() && !ft.is_symlink())
+        {
+            allowed.insert(entry.path().to_path_buf());
+        }
+    }
+    allowed
+}
+
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
     let walker = WalkBuilder::new(dir)
         .hidden(true)
@@ -666,7 +973,21 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
             }
             if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                 let name = entry.file_name().to_string_lossy();
-                return !IGNORED_DIRS.contains(&name.as_ref()) && !name.starts_with('.');
+                if name.starts_with('.') {
+                    return false;
+                }
+                // `src/bin/` (and `<crate>/src/bin/`) is a standard Rust/Cargo binary target
+                // source directory, not a compiled artifact directory.
+                if name == "bin"
+                    && entry
+                        .path()
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .is_some_and(|p| p == "src")
+                {
+                    return true;
+                }
+                return !IGNORED_DIRS.contains(&name.as_ref());
             }
             true
         })
@@ -711,7 +1032,10 @@ mod tests {
 
         let index = WorkspaceIndex::new(tmp.clone());
         assert!(!index.files.contains_key("large.rs"));
-        assert!(index.read_errors.iter().any(|error| error.contains("exceeds") || error.contains("limit")));
+        assert!(index
+            .read_errors
+            .iter()
+            .any(|error| error.contains("exceeds") || error.contains("limit")));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -957,6 +1281,121 @@ mod tests {
         assert!(changed_after);
         assert_eq!(idx.index_generation, 2);
         assert!(idx.cached_graph.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn indexes_src_bin_sources_but_keeps_top_level_bin_and_build_excluded_until_explicitly_admitted(
+    ) {
+        let tmp = std::env::temp_dir().join("storm_src_bin_and_explicit_build");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src/bin/app")).unwrap();
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::create_dir_all(tmp.join("build")).unwrap();
+        fs::create_dir_all(tmp.join("ignored_build")).unwrap();
+        fs::write(tmp.join(".gitignore"), "ignored_build/\nbuild/secret.rs\n").unwrap();
+
+        fs::write(tmp.join("src/lib.rs"), "pub fn core_fn() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            tmp.join("src/bin/app/main.rs"),
+            "use crate::core_fn;\nfn main() { let _ = core_fn(); }\n",
+        )
+        .unwrap();
+        // Top-level bin/ and build/ should NOT enter general discovery.
+        fs::write(tmp.join("bin/tool.rs"), "pub fn bin_tool() {}\n").unwrap();
+        fs::write(tmp.join("bin/app.exe"), b"MZ\x90\x00").unwrap();
+        fs::write(
+            tmp.join("build/gen.rs"),
+            "pub fn gen_helper() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("build/secret.rs"), "pub fn secret() {}\n").unwrap();
+        fs::write(tmp.join("build/artifact.o"), b"\x7fELF").unwrap();
+        fs::write(tmp.join("ignored_build/skip.rs"), "pub fn skip() {}\n").unwrap();
+
+        let mut idx = WorkspaceIndex::new(tmp.clone());
+        assert!(idx.files.contains_key("src/lib.rs"));
+        assert!(idx.files.contains_key("src/bin/app/main.rs"));
+        assert!(!idx.files.contains_key("bin/tool.rs"));
+        assert!(!idx.files.contains_key("bin/app.exe"));
+        assert!(!idx.files.contains_key("build/gen.rs"));
+        assert!(!idx.files.contains_key("build/secret.rs"));
+        assert!(!idx.files.contains_key("build/artifact.o"));
+
+        // Explicit admission allows tracked source file in build/.
+        let admitted = idx.admit_explicit_file("build/gen.rs").unwrap();
+        assert_eq!(admitted, "build/gen.rs");
+        assert!(idx.files.contains_key("build/gen.rs"));
+
+        // Explicit admission still enforces .gitignore, binary/unknown extensions, and traversal.
+        assert!(matches!(
+            idx.admit_explicit_file("build/secret.rs"),
+            Err(ExplicitFileError::Ineligible(_))
+        ));
+        assert!(matches!(
+            idx.admit_explicit_file("ignored_build/skip.rs"),
+            Err(ExplicitFileError::Ineligible(_))
+        ));
+        assert!(matches!(
+            idx.admit_explicit_file("build/artifact.o"),
+            Err(ExplicitFileError::Ineligible(_))
+        ));
+        assert!(matches!(
+            idx.admit_explicit_file("../outside.rs"),
+            Err(ExplicitFileError::Security(_))
+        ));
+
+        // Incremental sync retains still-valid explicit files and drops deleted ones.
+        assert!(!idx.sync_incremental());
+        assert!(idx.files.contains_key("build/gen.rs"));
+        fs::remove_file(tmp.join("build/gen.rs")).unwrap();
+        assert!(idx.sync_incremental());
+        assert!(!idx.files.contains_key("build/gen.rs"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_admission_rejects_symlinks_pointing_outside_or_inside_root() {
+        let tmp = std::env::temp_dir().join("storm_explicit_symlink_guard");
+        let root = tmp.join("ws");
+        let outside_dir = tmp.join("outside_dir");
+        let outside_file = outside_dir.join("outside.rs");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(root.join("src/real.rs"), "pub fn real_fn() {}\n").unwrap();
+        fs::write(&outside_file, "pub fn outside() {}\n").unwrap();
+
+        // 1. Final file symlink pointing outside workspace
+        std::os::unix::fs::symlink(&outside_file, root.join("build/escape.rs")).unwrap();
+        // 2. Final file symlink pointing inside workspace
+        std::os::unix::fs::symlink(root.join("src/real.rs"), root.join("build/in_file_link.rs"))
+            .unwrap();
+        // 3. Intermediate directory symlink pointing inside workspace
+        std::os::unix::fs::symlink(root.join("src"), root.join("build-link-in")).unwrap();
+        // 4. Intermediate directory symlink pointing outside workspace
+        std::os::unix::fs::symlink(&outside_dir, root.join("build-link-out")).unwrap();
+
+        let mut idx = WorkspaceIndex::new(root.clone());
+        for bad in [
+            "build/escape.rs",
+            "build/in_file_link.rs",
+            "build-link-in/real.rs",
+            "build-link-out/outside.rs",
+        ] {
+            assert!(
+                matches!(
+                    idx.admit_explicit_file(bad),
+                    Err(ExplicitFileError::Security(_))
+                ),
+                "Expected Security error for '{}'",
+                bad
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
