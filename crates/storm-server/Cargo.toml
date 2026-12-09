@@ -19,6 +19,6 @@ rayon.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-storm-ast = { version = "0.9.9", path = "../storm-ast" }
-storm-spectral = { version = "0.9.9", path = "../storm-spectral" }
-storm-editor = { version = "0.9.9", path = "../storm-editor" }
+storm-ast = { version = "1.0.0", path = "../storm-ast" }
+storm-spectral = { version = "1.0.0", path = "../storm-spectral" }
+storm-editor = { version = "1.0.0", path = "../storm-editor" }

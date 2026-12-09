@@ -2,7 +2,7 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-09
 
 ### Security
 - **VCS metadata confinement:** All workspace file tools now reject `.git`, `.hg`, `.svn`, and `.jj` paths, including symlink aliases into those directories, while retaining access to ordinary files such as `.gitignore`.
