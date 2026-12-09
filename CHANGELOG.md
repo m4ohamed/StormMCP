@@ -2,7 +2,7 @@
 
 All notable changes to **StormMCP** are documented in this file.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-09
 
 ### Security
 - **VCS metadata confinement:** All workspace file tools now reject `.git`, `.hg`, `.svn`, and `.jj` paths, including symlink aliases into those directories, while retaining access to ordinary files such as `.gitignore`.
@@ -13,6 +13,7 @@ All notable changes to **StormMCP** are documented in this file.
 ### Added
 - **Incremental atomic batch repair (storm_edit_batch):** Added process-local preview / repair / commit plan flow. A rejected operation can be corrected by zero-based operationId without resending the full edit array; optional oldText and filePath corrections are supported. The complete plan is revalidated before the existing WAL-backed all-or-nothing commit. Preview/repair diagnostics are compact by default; full diffs are opt-in via includeDiff.
 - **Stale-plan protection and bounds:** Plans expire after 10 minutes, are capped by count, operation count, and serialized size, and are invalidated when target file fingerprints change or the workspace is switched. Added end-to-end repair/commit coverage and a stale-file fingerprint regression test.
+- **Explicit seeds under ignored directories (storm_pack_context):** Explicitly requested seed files inside ignored or build directories are now admitted instead of silently dropped, and every omitted seed is reported with a reason in a new `omittedSeeds` array. The search index now resyncs after writes.
 
 
 ## [0.9.9] - 2026-12-04

@@ -3,7 +3,7 @@ name: storm-mcp
 description: Use StormMCP's 23 native Rust MCP tools for Tree-Sitter AST navigation across 11 languages, .gitignore-aware file listing, read-only Git status, token-budgeted 1-hop context packing, Spectral/Katz architecture audits, fail-closed WAL atomic editing with dryRun and undo, and syntax/config validation (including JSON, .arb, XML, and .plist). Use for multi-file codebase exploration, auditing, refactoring, or safe surgical edits. Don't use for non-code binary file manipulation or git push/commit operations.
 ---
 
-# StormMCP Workflow (`v0.9.9` — 23 Tools)
+# StormMCP Workflow (`v1.0.0` — 23 Tools)
 
 StormMCP provides sub-millisecond Tree-Sitter AST intelligence across 11 languages (Rust, Dart/Flutter, TypeScript/TSX, JavaScript/JSX, Python, C/C++, C#/Unity, Kotlin, Java, Go, and HLSL/ShaderLab), backed by a fail-closed Write-Ahead Log (WAL) with `JournalHealth` protection and `storm_undo`.
 
