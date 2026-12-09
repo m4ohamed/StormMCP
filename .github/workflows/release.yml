@@ -1,6 +1,9 @@
 name: StormMCP Release
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       version:
@@ -24,10 +27,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      attestations: read
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
+      reuse_existing_release: ${{ steps.resolve.outputs.reuse_existing_release }}
     steps:
       - name: Checkout full history
         uses: actions/checkout@v4
@@ -37,21 +42,45 @@ jobs:
       - name: Resolve or create immutable version tag
         id: resolve
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
-            echo "::error::Releases must be dispatched from main."
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+              echo "::error::Tag push trigger requires refs/tags/v*."
+              exit 1
+            fi
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${TAG#v}"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/main" && "${GITHUB_REF}" != refs/tags/v* ]]; then
+              echo "::error::Releases must be dispatched from main or a release tag (refs/tags/v*)."
+              exit 1
+            fi
+            VERSION="${INPUT_VERSION}"
+            if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid version: ${VERSION}"
+              exit 1
+            fi
+            TAG="v${VERSION}"
+            if [[ "${GITHUB_REF}" == refs/tags/v* && "${GITHUB_REF#refs/tags/}" != "${TAG}" ]]; then
+              echo "::error::Dispatched tag ${GITHUB_REF#refs/tags/} does not match requested version ${VERSION}."
+              exit 1
+            fi
+          else
+            echo "::error::Unsupported event: ${EVENT_NAME}"
             exit 1
           fi
 
-          VERSION="${INPUT_VERSION}"
           if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Invalid version: ${VERSION}"
             exit 1
           fi
-          TAG="v${VERSION}"
+
           git fetch origin +refs/heads/main:refs/remotes/origin/main --tags
 
           REMOTE_TAG="$(git ls-remote --refs origin "refs/tags/${TAG}")"
@@ -64,6 +93,10 @@ jobs:
             fi
             echo "Reusing immutable tag ${TAG} at ${SOURCE_SHA}."
           else
+            if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+              echo "::error::Tag ${TAG} does not exist yet; create it from main."
+              exit 1
+            fi
             SOURCE_SHA="${GITHUB_SHA}"
           fi
 
@@ -80,13 +113,94 @@ jobs:
             git push origin "${TAG}"
           fi
 
+          verify_checksums_file() {
+            local dir="$1"
+            local sums_file="${dir}/SHA256SUMS.txt"
+            test -s "${sums_file}"
+            local line_count
+            line_count="$(wc -l < "${sums_file}")"
+            if [[ "${line_count}" -ne 2 ]]; then
+              echo "::error::SHA256SUMS.txt must contain exactly 2 entries (found ${line_count})."
+              return 1
+            fi
+            grep -Eq '^[0-9a-f]{64}  storm-mcp-linux-x86_64$' "${sums_file}" || return 1
+            grep -Eq '^[0-9a-f]{64}  storm-mcp-windows-x86_64\.exe$' "${sums_file}" || return 1
+            (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
+          }
+
+          REUSE_EXISTING="false"
+          set +e
+          REL_JSON="$(gh release view "${TAG}" --json isDraft,assets 2>/tmp/gh-release-view.err)"
+          REL_STATUS=$?
+          set -e
+
+          if [[ "${REL_STATUS}" -eq 0 ]]; then
+            IS_DRAFT="$(printf '%s' "${REL_JSON}" | jq -r '.isDraft')"
+            ASSET_COUNT="$(printf '%s' "${REL_JSON}" | jq '.assets | length')"
+            HAS_LINUX="$(printf '%s' "${REL_JSON}" | jq -r '[.assets[].name] | index("storm-mcp-linux-x86_64") != null')"
+            HAS_WIN="$(printf '%s' "${REL_JSON}" | jq -r '[.assets[].name] | index("storm-mcp-windows-x86_64.exe") != null')"
+            HAS_SUMS="$(printf '%s' "${REL_JSON}" | jq -r '[.assets[].name] | index("SHA256SUMS.txt") != null')"
+
+            if [[ "${ASSET_COUNT}" -eq 3 && "${HAS_LINUX}" == "true" && "${HAS_WIN}" == "true" && "${HAS_SUMS}" == "true" ]]; then
+              mkdir -p /tmp/existing-release-check
+              gh release download "${TAG}" --dir /tmp/existing-release-check \
+                --pattern "storm-mcp-linux-x86_64" \
+                --pattern "storm-mcp-windows-x86_64.exe" \
+                --pattern "SHA256SUMS.txt"
+              ALL_ATTESTED="true"
+              for bin in storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe; do
+                if [[ ! -s "/tmp/existing-release-check/${bin}" ]]; then
+                  ALL_ATTESTED="false"
+                  break
+                fi
+                if ! gh attestation verify "/tmp/existing-release-check/${bin}" \
+                  --repo "${GITHUB_REPOSITORY}" \
+                  --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+                  --source-digest "${SOURCE_SHA}" \
+                  --deny-self-hosted-runners; then
+                  echo "Existing release asset ${bin} lacks valid provenance attestation for ${SOURCE_SHA}."
+                  ALL_ATTESTED="false"
+                  break
+                fi
+              done
+              if [[ "${ALL_ATTESTED}" == "true" ]] && verify_checksums_file /tmp/existing-release-check; then
+                REUSE_EXISTING="true"
+                echo "Verified provenance attestations and checksums for existing release ${TAG} (draft=${IS_DRAFT}); skipping rebuild."
+              elif [[ "${IS_DRAFT}" == "false" ]]; then
+                echo "::error::Public release ${TAG} already exists without valid provenance attestations for ${SOURCE_SHA}. Refusing to overwrite public release assets."
+                exit 1
+              fi
+            elif [[ "${IS_DRAFT}" == "false" ]]; then
+              echo "::error::Public release ${TAG} already exists with unexpected or incomplete assets (count=${ASSET_COUNT}). Refusing to modify public release assets."
+              exit 1
+            fi
+          elif grep -qi 'release not found' /tmp/gh-release-view.err; then
+            echo "No existing release for ${TAG}; will build and attest."
+          else
+            cat /tmp/gh-release-view.err
+            echo "::error::gh release view failed due to API/auth/network error."
+            exit 1
+          fi
+
+          if [[ "${REUSE_EXISTING}" != "true" && "${GITHUB_SHA}" != "${SOURCE_SHA}" ]]; then
+            echo "::error::Cannot build and attest ${TAG} (${SOURCE_SHA}) from workflow commit ${GITHUB_SHA}. Dispatch this workflow from tag ${TAG} (or push tag ${TAG}) so OIDC provenance matches ${SOURCE_SHA}."
+            exit 1
+          fi
+
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "source_sha=${SOURCE_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "reuse_existing_release=${REUSE_EXISTING}" >> "${GITHUB_OUTPUT}"
 
   build:
     name: Test & Build (${{ matrix.os }})
     needs: prepare
+    if: needs.prepare.outputs.reuse_existing_release != 'true'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -129,6 +243,11 @@ jobs:
         run: |
           mkdir -p dist
           cp "${{ matrix.bin_src }}" "dist/${{ matrix.bin_name }}"
+
+      - name: Attest binary build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/${{ matrix.bin_name }}
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -197,10 +316,17 @@ jobs:
   publish:
     name: Publish public assets, then npm
     needs: [prepare, build, storm-cloud, npm-package-check]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      needs.storm-cloud.result == 'success' &&
+      needs.npm-package-check.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
+      attestations: read
     steps:
       - name: Checkout exact tagged commit
         uses: actions/checkout@v4
@@ -214,48 +340,118 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - name: Download build artifacts
+        if: needs.prepare.outputs.reuse_existing_release != 'true'
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Verify binaries and generate checksums
+      - name: Verify built binaries
+        if: needs.prepare.outputs.reuse_existing_release != 'true'
         shell: bash
         run: |
           set -euo pipefail
           test -s release-assets/storm-mcp-linux-x86_64
           test -s release-assets/storm-mcp-windows-x86_64.exe
-          cd release-assets
-          sha256sum storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe > SHA256SUMS.txt
-          cat SHA256SUMS.txt
 
-      - name: Create or reuse draft without replacing published assets
+      - name: Create or reuse release with provenance-verified immutable assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          REUSE_EXISTING: ${{ needs.prepare.outputs.reuse_existing_release }}
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            echo "Reusing release ${RELEASE_TAG}."
-          else
-            gh release create "${RELEASE_TAG}" --draft --title "StormMCP (${RELEASE_TAG})" --generate-notes
+
+          verify_checksums_file() {
+            local dir="$1"
+            local sums_file="${dir}/SHA256SUMS.txt"
+            test -s "${sums_file}"
+            local line_count
+            line_count="$(wc -l < "${sums_file}")"
+            if [[ "${line_count}" -ne 2 ]]; then
+              echo "::error::SHA256SUMS.txt must contain exactly 2 entries (found ${line_count})."
+              return 1
+            fi
+            grep -Eq '^[0-9a-f]{64}  storm-mcp-linux-x86_64$' "${sums_file}" || return 1
+            grep -Eq '^[0-9a-f]{64}  storm-mcp-windows-x86_64\.exe$' "${sums_file}" || return 1
+            (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
+          }
+
+          if [[ "${REUSE_EXISTING}" == "true" ]]; then
+            mkdir -p final-assets
+            gh release download "${RELEASE_TAG}" --dir final-assets \
+              --pattern "storm-mcp-linux-x86_64" \
+              --pattern "storm-mcp-windows-x86_64.exe" \
+              --pattern "SHA256SUMS.txt"
+            for bin in storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe; do
+              test -s "final-assets/${bin}"
+              gh attestation verify "final-assets/${bin}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+                --source-digest "${SOURCE_SHA}" \
+                --deny-self-hosted-runners
+            done
+            verify_checksums_file final-assets
+            echo "Re-verified reused release ${RELEASE_TAG} assets, attestations, and checksums before npm publish."
+            exit 0
           fi
 
-          mkdir -p existing-assets
-          for asset in storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe SHA256SUMS.txt; do
-            if gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name' | grep -Fxq "${asset}"; then
-              gh release download "${RELEASE_TAG}" --pattern "${asset}" --dir existing-assets
-              if ! cmp -s "release-assets/${asset}" "existing-assets/${asset}"; then
-                echo "::error::Existing release asset ${asset} differs. Refusing to overwrite an immutable release asset."
-                exit 1
-              fi
-              echo "Verified existing immutable asset: ${asset}"
-            else
-              gh release upload "${RELEASE_TAG}" "release-assets/${asset}"
-              echo "Uploaded missing asset: ${asset}"
+          set +e
+          REL_JSON="$(gh release view "${RELEASE_TAG}" --json isDraft,assets 2>/tmp/gh-release-view.err)"
+          REL_STATUS=$?
+          set -e
+
+          if [[ "${REL_STATUS}" -eq 0 ]]; then
+            IS_DRAFT="$(printf '%s' "${REL_JSON}" | jq -r '.isDraft')"
+            if [[ "${IS_DRAFT}" != "true" ]]; then
+              echo "::error::Public release ${RELEASE_TAG} already exists; refusing to modify published assets."
+              exit 1
             fi
+            echo "Updating incomplete draft release ${RELEASE_TAG}."
+          elif grep -qi 'release not found' /tmp/gh-release-view.err; then
+            gh release create "${RELEASE_TAG}" --draft --title "StormMCP (${RELEASE_TAG})" --generate-notes
+            REL_JSON="$(gh release view "${RELEASE_TAG}" --json isDraft,assets)"
+          else
+            cat /tmp/gh-release-view.err
+            echo "::error::gh release view failed due to API/auth/network error."
+            exit 1
+          fi
+
+          mkdir -p final-assets
+          EXISTING_LIST="$(printf '%s' "${REL_JSON}" | jq -r '.assets[].name')"
+          for bin in storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe; do
+            if printf '%s\n' "${EXISTING_LIST}" | grep -Fxq "${bin}"; then
+              gh release download "${RELEASE_TAG}" --pattern "${bin}" --dir final-assets
+              if [[ -s "final-assets/${bin}" ]] && gh attestation verify "final-assets/${bin}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+                --source-digest "${SOURCE_SHA}" \
+                --deny-self-hosted-runners 2>/dev/null; then
+                echo "Verified provenance attestation for existing draft binary: ${bin}"
+              else
+                echo "Replacing unattested/incomplete draft asset: ${bin}"
+                cp "release-assets/${bin}" "final-assets/${bin}"
+                gh release upload "${RELEASE_TAG}" "final-assets/${bin}" --clobber
+              fi
+            else
+              cp "release-assets/${bin}" "final-assets/${bin}"
+              gh release upload "${RELEASE_TAG}" "final-assets/${bin}"
+              echo "Uploaded missing binary: ${bin}"
+            fi
+
+            gh attestation verify "final-assets/${bin}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-digest "${SOURCE_SHA}" \
+              --deny-self-hosted-runners
           done
+
+          (cd final-assets && sha256sum storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          verify_checksums_file final-assets
+          gh release upload "${RELEASE_TAG}" "final-assets/SHA256SUMS.txt" --clobber
+          echo "Uploaded verified SHA256SUMS.txt"
 
       - name: Verify npm version state before making release public
         id: npm_state
@@ -294,10 +490,11 @@ jobs:
             exit 1
           fi
 
-      - name: Make release public before npm publish
+      - name: Final-verify release assets and make release public before npm publish
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -305,10 +502,39 @@ jobs:
           RELEASE_ID="$(printf '%s' "${RELEASE_JSON}" | jq -r '.databaseId')"
           IS_DRAFT="$(printf '%s' "${RELEASE_JSON}" | jq -r '.isDraft')"
           ASSET_COUNT="$(printf '%s' "${RELEASE_JSON}" | jq '.assets | length')"
-          if [[ "${ASSET_COUNT}" -lt 3 ]]; then
-            echo "::error::Release assets are incomplete; refusing to publish npm."
+          HAS_LINUX="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[].name] | index("storm-mcp-linux-x86_64") != null')"
+          HAS_WIN="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[].name] | index("storm-mcp-windows-x86_64.exe") != null')"
+          HAS_SUMS="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[].name] | index("SHA256SUMS.txt") != null')"
+          if [[ "${ASSET_COUNT}" -ne 3 || "${HAS_LINUX}" != "true" || "${HAS_WIN}" != "true" || "${HAS_SUMS}" != "true" ]]; then
+            echo "::error::Release assets must be exactly storm-mcp-linux-x86_64, storm-mcp-windows-x86_64.exe, and SHA256SUMS.txt (found count=${ASSET_COUNT}); refusing to publish."
             exit 1
           fi
+
+          rm -rf /tmp/pre-public-verify
+          mkdir -p /tmp/pre-public-verify
+          gh release download "${RELEASE_TAG}" --dir /tmp/pre-public-verify \
+            --pattern "storm-mcp-linux-x86_64" \
+            --pattern "storm-mcp-windows-x86_64.exe" \
+            --pattern "SHA256SUMS.txt"
+
+          for bin in storm-mcp-linux-x86_64 storm-mcp-windows-x86_64.exe; do
+            test -s "/tmp/pre-public-verify/${bin}"
+            gh attestation verify "/tmp/pre-public-verify/${bin}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-digest "${SOURCE_SHA}" \
+              --deny-self-hosted-runners
+          done
+
+          test -s /tmp/pre-public-verify/SHA256SUMS.txt
+          if [[ "$(wc -l < /tmp/pre-public-verify/SHA256SUMS.txt)" -ne 2 ]]; then
+            echo "::error::SHA256SUMS.txt must contain exactly 2 entries."
+            exit 1
+          fi
+          grep -Eq '^[0-9a-f]{64}  storm-mcp-linux-x86_64$' /tmp/pre-public-verify/SHA256SUMS.txt
+          grep -Eq '^[0-9a-f]{64}  storm-mcp-windows-x86_64\.exe$' /tmp/pre-public-verify/SHA256SUMS.txt
+          (cd /tmp/pre-public-verify && sha256sum -c SHA256SUMS.txt)
+
           if [[ "${IS_DRAFT}" == "true" ]]; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false -F make_latest=true
           else
