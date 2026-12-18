@@ -1033,6 +1033,186 @@ pub fn apply_transactional_replace(
     })
 }
 
+pub fn apply_transactional_replace_with_options(
+    path: &Path,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    expected_matches: Option<usize>,
+    verify_syntax: bool,
+    dry_run: bool,
+) -> TxEditResult {
+    if !replace_all && expected_matches.is_none() {
+        return apply_transactional_replace(path, old_text, new_text, verify_syntax, dry_run);
+    }
+
+    let file_display = path.display().to_string();
+    if old_text.is_empty() {
+        return TxEditResult {
+            committed: false,
+            rolled_back: true,
+            dry_run,
+            tx_id: None,
+            file: file_display,
+            message: "Invalid edit: `oldText` must not be empty.".to_string(),
+            syntax_errors: Vec::new(),
+            lines_before: 0,
+            lines_after: 0,
+            diff: None,
+        };
+    }
+
+    let original = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            return TxEditResult {
+                committed: false,
+                rolled_back: true,
+                dry_run,
+                tx_id: None,
+                file: file_display,
+                message: format!("Failed to read target file: {}", e),
+                syntax_errors: Vec::new(),
+                lines_before: 0,
+                lines_after: 0,
+                diff: None,
+            };
+        }
+    };
+
+    let lines_before = original.lines().count();
+    let match_count = original.matches(old_text).count();
+    if match_count == 0 {
+        return TxEditResult {
+            committed: false,
+            rolled_back: true,
+            dry_run,
+            tx_id: None,
+            file: file_display,
+            message: "Target `oldText` was not found in file.".to_string(),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after: lines_before,
+            diff: None,
+        };
+    }
+    if !replace_all && match_count > 1 {
+        return TxEditResult {
+            committed: false,
+            rolled_back: true,
+            dry_run,
+            tx_id: None,
+            file: file_display,
+            message: format!(
+                "Ambiguous edit: `oldText` matched {} locations. Set `replaceAll: true` to replace all occurrences.",
+                match_count
+            ),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after: lines_before,
+            diff: None,
+        };
+    }
+    if let Some(expected) = expected_matches {
+        if match_count != expected {
+            return TxEditResult {
+                committed: false,
+                rolled_back: true,
+                dry_run,
+                tx_id: None,
+                file: file_display,
+                message: format!(
+                    "ATOMIC ROLLBACK: Expected {} match(es) for `oldText`, found {}. Disk was NOT modified.",
+                    expected, match_count
+                ),
+                syntax_errors: Vec::new(),
+                lines_before,
+                lines_after: lines_before,
+                diff: None,
+            };
+        }
+    }
+
+    let candidate = if replace_all {
+        original.replace(old_text, new_text)
+    } else {
+        original.replacen(old_text, new_text, 1)
+    };
+    let lines_after = candidate.lines().count();
+
+    if verify_syntax {
+        let before_errs = parse_source(path, &original).syntax_errors;
+        let after_errs = parse_source(path, &candidate).syntax_errors;
+        let newly_introduced = find_new_syntax_errors(&before_errs, &after_errs);
+        if !newly_introduced.is_empty() {
+            return TxEditResult {
+                committed: false,
+                rolled_back: true,
+                dry_run,
+                tx_id: None,
+                file: file_display,
+                message: format!(
+                    "ATOMIC ROLLBACK: Edit introduced {} new Tree-Sitter syntax error(s). Disk was NOT modified.",
+                    newly_introduced.len()
+                ),
+                syntax_errors: newly_introduced,
+                lines_before,
+                lines_after,
+                diff: None,
+            };
+        }
+    }
+
+    if dry_run {
+        return TxEditResult {
+            committed: false,
+            rolled_back: false,
+            dry_run: true,
+            tx_id: None,
+            file: file_display,
+            message: format!(
+                "Dry-run validated {} replacement(s). Disk was NOT modified.",
+                match_count
+            ),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after,
+            diff: Some(generate_unified_diff(&file_display, &original, &candidate)),
+        };
+    }
+
+    if let Err(e) = atomic_write_file(path, candidate.as_bytes()) {
+        return TxEditResult {
+            committed: false,
+            rolled_back: true,
+            dry_run: false,
+            tx_id: None,
+            file: file_display,
+            message: format!("Atomic write failed (zero bytes committed): {}", e),
+            syntax_errors: Vec::new(),
+            lines_before,
+            lines_after: lines_before,
+            diff: None,
+        };
+    }
+
+    TxEditResult {
+        committed: true,
+        rolled_back: false,
+        dry_run: false,
+        tx_id: None,
+        file: file_display,
+        message: format!(
+            "Committed atomic edit replacing {} occurrence(s).",
+            match_count
+        ),
+        syntax_errors: Vec::new(),
+        lines_before,
+        lines_after,
+        diff: None,
+    }
+}
+
 pub fn apply_transactional_batch(
     edits: &[BatchEditItem],
     verify_syntax: bool,

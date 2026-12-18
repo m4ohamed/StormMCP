@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use storm_ast::parse_source;
 use storm_editor::{
     apply_create_file, apply_delete_file, apply_rename_file, apply_symbol_replace,
-    apply_transactional_batch, apply_transactional_replace, collect_missing_parent_dirs,
+    apply_transactional_batch, apply_transactional_replace_with_options, collect_missing_parent_dirs,
     restore_files, BatchEditItem, BatchTxResult, EditJournal, JournalFileSnapshot, JournalHealth,
     TxEditResult,
 };
@@ -1313,6 +1313,389 @@ fn validate_xml_well_formed(source: &str, require_plist_root: bool) -> Vec<Value
     errors
 }
 
+fn get_file_path_arg(args: &Value) -> Option<&str> {
+    args.get("filePath")
+        .or_else(|| args.get("path"))
+        .and_then(|v| v.as_str())
+}
+
+fn validate_css_syntax(source: &str) -> Vec<Value> {
+    let mut errors: Vec<Value> = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut stack: Vec<(char, usize, usize)> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start_line = line;
+            let start_col = col;
+            i += 2;
+            col += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    col += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                i += 1;
+            }
+            if !closed {
+                errors.push(json!({
+                    "kind": "CSS_UNCLOSED_COMMENT",
+                    "line": start_line,
+                    "column": start_col,
+                    "snippet": "Unclosed CSS comment '/*'"
+                }));
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start_line = line;
+            let start_col = col;
+            i += 1;
+            col += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 2;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == quote {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if c == b'\n' {
+                    break;
+                }
+                col += 1;
+                i += 1;
+            }
+            if !closed {
+                errors.push(json!({
+                    "kind": "CSS_UNCLOSED_STRING",
+                    "line": start_line,
+                    "column": start_col,
+                    "snippet": format!("Unclosed CSS string literal starting with {}", quote as char)
+                }));
+            }
+            continue;
+        }
+        match b {
+            b'{' | b'(' => stack.push((b as char, line, col)),
+            b'}' | b')' => {
+                let expected = if b == b'}' { '{' } else { '(' };
+                match stack.last().copied() {
+                    Some((open, _, _)) if open == expected => {
+                        stack.pop();
+                    }
+                    Some((open, open_line, open_col)) => {
+                        errors.push(json!({
+                            "kind": "CSS_MISMATCHED_DELIMITER",
+                            "line": line,
+                            "column": col,
+                            "snippet": format!("Unexpected '{}' (open '{}' at {}:{})", b as char, open, open_line, open_col)
+                        }));
+                    }
+                    None => {
+                        errors.push(json!({
+                            "kind": "CSS_UNMATCHED_CLOSER",
+                            "line": line,
+                            "column": col,
+                            "snippet": format!("Unmatched closing '{}'", b as char)
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if b == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+        i += 1;
+    }
+
+    for (open, open_line, open_col) in stack {
+        errors.push(json!({
+            "kind": "CSS_UNCLOSED_DELIMITER",
+            "line": open_line,
+            "column": open_col,
+            "snippet": format!("Unclosed '{}'", open)
+        }));
+    }
+    errors
+}
+
+fn is_html_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn html_attr_has_src(attrs: &str) -> bool {
+    let lower = attrs.to_ascii_lowercase();
+    lower.split_whitespace().any(|tok| {
+        tok == "src"
+            || tok.starts_with("src=")
+            || tok.contains(" src=")
+            || tok.starts_with("src\"")
+    })
+}
+
+fn html_script_is_js(attrs: &str) -> bool {
+    let lower = attrs.to_ascii_lowercase();
+    let Some(idx) = lower.find("type=") else {
+        return true;
+    };
+    let rest = lower[idx + 5..].trim_start();
+    let val = if let Some(stripped) = rest.strip_prefix('"') {
+        stripped.split('"').next().unwrap_or("")
+    } else if let Some(stripped) = rest.strip_prefix('\'') {
+        stripped.split('\'').next().unwrap_or("")
+    } else {
+        rest.split_whitespace().next().unwrap_or("")
+    };
+    val.is_empty()
+        || val.contains("javascript")
+        || val.contains("ecmascript")
+        || val == "module"
+}
+
+fn line_at_byte(source: &str, byte_idx: usize) -> usize {
+    source[..byte_idx.min(source.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
+}
+
+fn validate_html_syntax(source: &str) -> Vec<Value> {
+    let mut errors: Vec<Value> = Vec::new();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut i = 0usize;
+    let bytes = source.as_bytes();
+
+    while i < bytes.len() {
+        let Some(rel_lt) = source[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        let line = line_at_byte(source, lt);
+        let rest = &source[lt..];
+
+        if rest.starts_with("<!--") {
+            if let Some(end_rel) = rest[4..].find("-->") {
+                i = lt + 4 + end_rel + 3;
+                continue;
+            } else {
+                errors.push(json!({
+                    "kind": "HTML_UNCLOSED_COMMENT",
+                    "line": line,
+                    "column": 1,
+                    "snippet": "Unclosed HTML comment '<!--'"
+                }));
+                break;
+            }
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            if let Some(gt_rel) = rest.find('>') {
+                i = lt + gt_rel + 1;
+                continue;
+            } else {
+                errors.push(json!({
+                    "kind": "HTML_UNCLOSED_DECLARATION",
+                    "line": line,
+                    "column": 1,
+                    "snippet": "Unclosed HTML declaration/processing instruction"
+                }));
+                break;
+            }
+        }
+
+        // Find closing '>' respecting quoted attribute values
+        let mut gt = None;
+        let mut quote: Option<u8> = None;
+        let mut j = lt + 1;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                gt = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(gt_idx) = gt else {
+            errors.push(json!({
+                "kind": "HTML_UNCLOSED_TAG",
+                "line": line,
+                "column": 1,
+                "snippet": "Unclosed HTML tag '<'"
+            }));
+            break;
+        };
+
+        let inner = source[lt + 1..gt_idx].trim();
+        i = gt_idx + 1;
+        if inner.is_empty() {
+            continue;
+        }
+
+        if let Some(close_rest) = inner.strip_prefix('/') {
+            let tag = close_rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if tag.is_empty() || is_html_void_tag(&tag) {
+                continue;
+            }
+            if let Some(pos) = stack.iter().rposition(|(t, _)| t == &tag) {
+                let unclosed = stack.split_off(pos + 1);
+                for (ut, ul) in unclosed {
+                    errors.push(json!({
+                        "kind": "HTML_UNCLOSED_ELEMENT",
+                        "line": ul,
+                        "column": 1,
+                        "snippet": format!("Unclosed HTML element '<{}>' before '</{}>'", ut, tag)
+                    }));
+                }
+                stack.pop();
+            } else {
+                errors.push(json!({
+                    "kind": "HTML_UNMATCHED_CLOSING_TAG",
+                    "line": line,
+                    "column": 1,
+                    "snippet": format!("Unmatched closing tag '</{}>'", tag)
+                }));
+            }
+            continue;
+        }
+
+        let self_closing = inner.ends_with('/');
+        let inner_trimmed = if self_closing {
+            inner[..inner.len() - 1].trim_end()
+        } else {
+            inner
+        };
+        let mut split_idx = inner_trimmed.len();
+        for (k, ch) in inner_trimmed.char_indices() {
+            if ch.is_ascii_whitespace() {
+                split_idx = k;
+                break;
+            }
+        }
+        let tag = inner_trimmed[..split_idx].to_ascii_lowercase();
+        let attrs = inner_trimmed[split_idx..].trim();
+        if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':') {
+            continue;
+        }
+
+        if !self_closing && (tag == "script" || tag == "style") {
+            let close_needle = format!("</{}", tag);
+            let body_start = i;
+            let body_start_line = line_at_byte(source, body_start);
+            let lower_tail = source[body_start..].to_ascii_lowercase();
+            let Some(end_rel) = lower_tail.find(&close_needle) else {
+                errors.push(json!({
+                    "kind": "HTML_UNCLOSED_ELEMENT",
+                    "line": line,
+                    "column": 1,
+                    "snippet": format!("Unclosed '<{}>' block", tag)
+                }));
+                break;
+            };
+            let body = &source[body_start..body_start + end_rel];
+            let after_close_rel = source[body_start + end_rel..].find('>');
+            i = match after_close_rel {
+                Some(gt_rel) => body_start + end_rel + gt_rel + 1,
+                None => source.len(),
+            };
+
+            if tag == "script" && !body.trim().is_empty() && !html_attr_has_src(attrs) && html_script_is_js(attrs) {
+                let parsed = storm_ast::parse_source(Path::new("inline.js"), body);
+                for err in parsed.syntax_errors {
+                    let mapped_line = body_start_line + err.line.saturating_sub(1);
+                    errors.push(json!({
+                        "kind": "HTML_INLINE_JS_SYNTAX_ERROR",
+                        "line": mapped_line,
+                        "column": err.column,
+                        "snippet": err.snippet
+                    }));
+                }
+            } else if tag == "style" && !body.trim().is_empty() {
+                for mut err in validate_css_syntax(body) {
+                    if let Some(obj) = err.as_object_mut() {
+                        if let Some(l) = obj.get("line").and_then(|v| v.as_u64()) {
+                            obj.insert("line".to_string(), json!(body_start_line as u64 + l.saturating_sub(1)));
+                        }
+                        obj.insert("kind".to_string(), json!("HTML_INLINE_CSS_SYNTAX_ERROR"));
+                    }
+                    errors.push(err);
+                }
+            }
+            continue;
+        }
+
+        if !self_closing && !is_html_void_tag(&tag) {
+            stack.push((tag, line));
+        }
+    }
+
+    for (tag, line) in stack {
+        errors.push(json!({
+            "kind": "HTML_UNCLOSED_ELEMENT",
+            "line": line,
+            "column": 1,
+            "snippet": format!("Unclosed HTML element '<{}>'", tag)
+        }));
+    }
+
+    errors
+}
+
 fn verify_structured_syntax(path: &Path, code: &str) -> Option<(&'static str, Vec<Value>)> {
     let ext = path
         .extension()
@@ -1335,6 +1718,8 @@ fn verify_structured_syntax(path: &Path, code: &str) -> Option<(&'static str, Ve
         "xml" | "csproj" | "svg" | "xaml" | "xcscheme" | "entitlements" => {
             Some(("xml", validate_xml_well_formed(code, false)))
         }
+        "html" | "htm" => Some(("html", validate_html_syntax(code))),
+        "css" => Some(("css", validate_css_syntax(code))),
         _ => None,
     }
 }
@@ -1587,7 +1972,7 @@ fn handle_tool_call(
             }
         }
         "storm_edit_tx" => {
-            let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
+            let Some(rel) = get_file_path_arg(args) else {
                 return err_text("Missing required argument: filePath");
             };
             let Some(old_text) = args.get("oldText").and_then(|v| v.as_str()) else {
@@ -1595,6 +1980,17 @@ fn handle_tool_call(
             };
             let Some(new_text) = args.get("newText").and_then(|v| v.as_str()) else {
                 return err_text("Missing required argument: newText");
+            };
+            let replace_all = args
+                .get("replaceAll")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let expected_matches = match args.get("expectedMatches") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n > 0 => Some(n as usize),
+                    _ => return err_text("Invalid argument: expectedMatches must be a positive integer"),
+                },
             };
             let mode = match parse_verify_mode(args) {
                 Ok(m) => m,
@@ -1624,10 +2020,12 @@ fn handle_tool_call(
                 Ok(id) => id,
                 Err(err_val) => return err_val,
             };
-            let res = apply_transactional_replace(
+            let res = apply_transactional_replace_with_options(
                 &abs,
                 old_text,
                 new_text,
+                replace_all,
+                expected_matches,
                 mode != VerifyMode::None,
                 dry_run,
             );
@@ -1706,7 +2104,7 @@ fn handle_tool_call(
             )
         }
         "storm_create_file" => {
-            let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) else {
+            let Some(rel) = get_file_path_arg(args) else {
                 return err_text("Missing required argument: filePath");
             };
             let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
@@ -4008,6 +4406,135 @@ mod tests {
         );
         assert_ne!(d_resp.get("isError").and_then(|v| v.as_bool()), Some(true));
         assert!(search(&mut index, &mut journal, "edited_b_sym").is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_edit_tx_supports_replace_all_expected_matches_and_path_alias() {
+        let tmp = make_temp_dir("edit_tx_replace_all");
+        let mut index = WorkspaceIndex::new(&tmp);
+        let mut journal = EditJournal::for_workspace(&tmp);
+
+        let create_resp = handle_tool_call(
+            "storm_create_file",
+            &json!({
+                "path": "client/host.html",
+                "content": "<html><body><div class=\"off\">a</div><div class=\"off\">b</div></body></html>\n",
+                "verify": "none"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(
+            create_resp.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let mismatch = handle_tool_call(
+            "storm_edit_tx",
+            &json!({
+                "path": "client/host.html",
+                "oldText": "class=\"off\"",
+                "newText": "class=\"on\"",
+                "replaceAll": true,
+                "expectedMatches": 3,
+                "verify": "none"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(mismatch.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let unchanged = fs::read_to_string(tmp.join("client/host.html")).unwrap();
+        assert_eq!(unchanged.matches("class=\"off\"").count(), 2);
+
+        let ok = handle_tool_call(
+            "storm_edit_tx",
+            &json!({
+                "path": "client/host.html",
+                "oldText": "class=\"off\"",
+                "newText": "class=\"on\"",
+                "replaceAll": true,
+                "expectedMatches": 2,
+                "verify": "none"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_ne!(ok.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let updated = fs::read_to_string(tmp.join("client/host.html")).unwrap();
+        assert_eq!(updated.matches("class=\"on\"").count(), 2);
+        assert_eq!(updated.matches("class=\"off\"").count(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_verify_syntax_validates_html_inline_js_and_css() {
+        let tmp = make_temp_dir("verify_html_css");
+        fs::write(
+            tmp.join("ok.html"),
+            "<!DOCTYPE html><html><head><style>body { color: red; }</style></head><body><br><script>const x = 1 + 2;</script></body></html>\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("bad_js.html"),
+            "<html><body><script>\nfunction broken( {\n</script></body></html>\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("ok.css"), "/* c */ .a { color: #fff; }\n").unwrap();
+        fs::write(tmp.join("bad.css"), ".a { color: #fff;\n").unwrap();
+
+        let mut index = WorkspaceIndex::new(&tmp);
+        let mut journal = EditJournal::for_workspace(&tmp);
+
+        let ok_html = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "filePath": "ok.html" }),
+            &mut index,
+            &mut journal,
+        );
+        let ok_html_body: Value =
+            serde_json::from_str(ok_html["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ok_html_body["format"], "html");
+        assert_eq!(ok_html_body["valid"], true);
+        assert_eq!(ok_html_body["errors"].as_array().unwrap().len(), 0);
+
+        let bad_js = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "filePath": "bad_js.html" }),
+            &mut index,
+            &mut journal,
+        );
+        let bad_js_body: Value =
+            serde_json::from_str(bad_js["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bad_js_body["format"], "html");
+        assert_eq!(bad_js_body["valid"], false);
+        assert!(!bad_js_body["errors"].as_array().unwrap().is_empty());
+
+        let ok_css = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "filePath": "ok.css" }),
+            &mut index,
+            &mut journal,
+        );
+        let ok_css_body: Value =
+            serde_json::from_str(ok_css["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ok_css_body["format"], "css");
+        assert_eq!(ok_css_body["valid"], true);
+        assert_eq!(ok_css_body["errors"].as_array().unwrap().len(), 0);
+
+        let bad_css = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "filePath": "bad.css" }),
+            &mut index,
+            &mut journal,
+        );
+        let bad_css_body: Value =
+            serde_json::from_str(bad_css["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bad_css_body["format"], "css");
+        assert_eq!(bad_css_body["valid"], false);
+        assert!(!bad_css_body["errors"].as_array().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
