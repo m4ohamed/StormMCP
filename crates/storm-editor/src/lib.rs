@@ -1164,6 +1164,7 @@ pub fn apply_transactional_replace_with_options(
     }
 
     if dry_run {
+        let diff = generate_unified_diff(&file_display, &original, &candidate);
         return TxEditResult {
             committed: false,
             rolled_back: false,
@@ -1177,7 +1178,7 @@ pub fn apply_transactional_replace_with_options(
             syntax_errors: Vec::new(),
             lines_before,
             lines_after,
-            diff: Some(generate_unified_diff(&file_display, &original, &candidate)),
+            diff: Some(diff),
         };
     }
 
