@@ -1520,8 +1520,8 @@ fn validate_html_syntax(source: &str) -> Vec<Value> {
         let line = line_at_byte(source, lt);
         let rest = &source[lt..];
 
-        if rest.starts_with("<!--") {
-            if let Some(end_rel) = rest[4..].find("-->") {
+        if let Some(after_open) = rest.strip_prefix("<!--") {
+            if let Some(end_rel) = after_open.find("-->") {
                 i = lt + 4 + end_rel + 3;
                 continue;
             } else {
