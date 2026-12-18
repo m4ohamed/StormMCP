@@ -4412,9 +4412,11 @@ mod tests {
 
     #[test]
     fn storm_edit_tx_supports_replace_all_expected_matches_and_path_alias() {
-        let tmp = make_temp_dir("edit_tx_replace_all");
-        let mut index = WorkspaceIndex::new(&tmp);
-        let mut journal = EditJournal::for_workspace(&tmp);
+        let tmp = std::env::temp_dir().join("storm_edit_tx_replace_all_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
 
         let create_resp = handle_tool_call(
             "storm_create_file",
@@ -4471,7 +4473,9 @@ mod tests {
 
     #[test]
     fn storm_verify_syntax_validates_html_inline_js_and_css() {
-        let tmp = make_temp_dir("verify_html_css");
+        let tmp = std::env::temp_dir().join("storm_verify_html_css_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
         fs::write(
             tmp.join("ok.html"),
             "<!DOCTYPE html><html><head><style>body { color: red; }</style></head><body><br><script>const x = 1 + 2;</script></body></html>\n",
@@ -4485,8 +4489,8 @@ mod tests {
         fs::write(tmp.join("ok.css"), "/* c */ .a { color: #fff; }\n").unwrap();
         fs::write(tmp.join("bad.css"), ".a { color: #fff;\n").unwrap();
 
-        let mut index = WorkspaceIndex::new(&tmp);
-        let mut journal = EditJournal::for_workspace(&tmp);
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
 
         let ok_html = handle_tool_call(
             "storm_verify_syntax",
