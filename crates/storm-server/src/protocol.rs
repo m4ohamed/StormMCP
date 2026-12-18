@@ -193,9 +193,11 @@ pub fn tool_definitions() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "filePath": { "type": "string" },
-                        "oldText": { "type": "string", "description": "Exact unique snippet to replace" },
+                        "filePath": { "type": "string", "description": "Workspace-relative target file path (`path` also accepted as an alias)" },
+                        "oldText": { "type": "string", "description": "Exact snippet to replace (must be unique unless `replaceAll: true`)" },
                         "newText": { "type": "string", "description": "Replacement snippet" },
+                        "replaceAll": { "type": "boolean", "description": "Replace all occurrences of `oldText` atomically instead of requiring uniqueness (default: false)" },
+                        "expectedMatches": { "type": "integer", "description": "Optional exact expected match count; rolls back if actual count differs" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (Tree-Sitter AST, default), 'check' (AST + compiler/type-checker rollback gate), or 'none'" },
                         "checkPreset": { "type": "string", "enum": ["cargo_check", "cargo_test", "flutter_analyze", "dart_analyze", "tsc", "pytest", "dotnet_build", "go_vet", "go_test", "mvn_compile", "gradle_compile"], "description": "Optional checker preset when verify='check' (auto-detected if omitted)" },
                         "checkTimeoutSecs": { "type": "integer", "description": "Optional timeout in seconds for verify='check' (default: 60)" },
@@ -233,7 +235,7 @@ pub fn tool_definitions() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "filePath": { "type": "string", "description": "Workspace-relative path for the new file" },
+                        "filePath": { "type": "string", "description": "Workspace-relative path for the new file (`path` also accepted as an alias)" },
                         "content": { "type": "string", "description": "Full text content to write" },
                         "overwrite": { "type": "boolean", "description": "Allow replacing an existing file (default: false)" },
                         "verify": { "type": "string", "enum": ["syntax", "check", "none"], "description": "Verification gate: 'syntax' (default), 'check', or 'none'" },
@@ -341,7 +343,7 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "storm_verify_syntax",
                 "annotations": ro_local,
-                "description": "Runs native Tree-Sitter AST syntax validation (11 programming languages) plus structural validation for JSON/ARB and XML/Plist config files (Info.plist, AndroidManifest.xml, .csproj) on a single file or the entire workspace.",
+                "description": "Runs native Tree-Sitter AST syntax validation (11 programming languages) plus structural validation for JSON/ARB, XML/Plist config files (Info.plist, AndroidManifest.xml, .csproj), CSS, and HTML (including inline `<script>` JS via Tree-Sitter and inline `<style>` CSS) on a single file or the entire workspace.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
