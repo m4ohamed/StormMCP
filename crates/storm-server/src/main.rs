@@ -2126,6 +2126,27 @@ fn handle_tool_call(
                 Ok(p) => p,
                 Err(e) => return err_text(e),
             };
+            if mode != VerifyMode::None {
+                if let Some((fmt, errs)) = verify_structured_syntax(&abs, content) {
+                    if !errs.is_empty() {
+                        return err_json(&json!({
+                            "committed": false,
+                            "rolled_back": true,
+                            "dry_run": dry_run,
+                            "tx_id": null,
+                            "file": rel,
+                            "message": format!(
+                                "ATOMIC ROLLBACK: {} syntax validation found {} error(s). Disk was NOT modified.",
+                                fmt.to_ascii_uppercase(),
+                                errs.len()
+                            ),
+                            "syntax_errors": errs,
+                            "lines_before": 0,
+                            "lines_after": content.lines().count()
+                        }));
+                    }
+                }
+            }
             let pre_snaps = if abs.exists() {
                 match JournalFileSnapshot::present_from_disk(abs.clone()) {
                     Ok(s) => vec![s],
@@ -2641,7 +2662,7 @@ fn handle_tool_call(
             }
         }
         "storm_verify_syntax" => {
-            if let Some(rel) = args.get("filePath").and_then(|v| v.as_str()) {
+            if let Some(rel) = get_file_path_arg(args) {
                 let abs = match index.resolve_safe(rel) {
                     Ok(p) => p,
                     Err(e) => return err_text(e),
@@ -2669,6 +2690,7 @@ fn handle_tool_call(
                 }
             } else {
                 index.sync_incremental();
+                let mut files_checked = index.files.len();
                 let mut broken = Vec::new();
                 for (rel, (_, parsed)) in &index.files {
                     if !parsed.syntax_errors.is_empty() {
@@ -2678,8 +2700,61 @@ fn handle_tool_call(
                         }));
                     }
                 }
+                let mut builder = WalkBuilder::new(&index.canonical_root);
+                builder
+                    .standard_filters(true)
+                    .hidden(true)
+                    .filter_entry(|entry| entry.file_name().to_str() != Some(".git"));
+                for entry_res in builder.build() {
+                    let Ok(entry) = entry_res else { continue };
+                    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        continue;
+                    }
+                    let abs = entry.path();
+                    let ext = abs
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    let Some(ext_str) = ext else { continue };
+                    if !matches!(
+                        ext_str.as_str(),
+                        "json"
+                            | "arb"
+                            | "plist"
+                            | "xml"
+                            | "csproj"
+                            | "svg"
+                            | "xaml"
+                            | "xcscheme"
+                            | "entitlements"
+                            | "html"
+                            | "htm"
+                            | "css"
+                    ) {
+                        continue;
+                    }
+                    let rel = abs
+                        .strip_prefix(&index.canonical_root)
+                        .or_else(|_| abs.strip_prefix(&index.root))
+                        .unwrap_or(abs)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let Ok(code) = fs::read_to_string(abs) else {
+                        continue;
+                    };
+                    if let Some((fmt, errs)) = verify_structured_syntax(abs, &code) {
+                        files_checked += 1;
+                        if !errs.is_empty() {
+                            broken.push(json!({
+                                "file": rel,
+                                "format": fmt,
+                                "errors": errs
+                            }));
+                        }
+                    }
+                }
                 ok_json(&json!({
-                    "filesChecked": index.files.len(),
+                    "filesChecked": files_checked,
                     "valid": broken.is_empty(),
                     "brokenFiles": broken
                 }))
@@ -4539,6 +4614,81 @@ mod tests {
         assert_eq!(bad_css_body["format"], "css");
         assert_eq!(bad_css_body["valid"], false);
         assert!(!bad_css_body["errors"].as_array().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storm_create_file_and_workspace_verify_syntax_catch_broken_html_css() {
+        let tmp = std::env::temp_dir().join("storm_structured_syntax_gates_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut index = WorkspaceIndex::new(tmp.clone());
+        let mut journal = EditJournal::new();
+
+        // 1. storm_create_file rejects broken HTML without writing to disk
+        let bad_html_create = handle_tool_call(
+            "storm_create_file",
+            &json!({
+                "path": "bad.html",
+                "content": "<html><body><script>function broken( {</script></body></html>",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(
+            bad_html_create.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(!tmp.join("bad.html").exists());
+
+        // 2. storm_create_file rejects broken CSS without writing to disk
+        let bad_css_create = handle_tool_call(
+            "storm_create_file",
+            &json!({
+                "path": "bad.css",
+                "content": ".a { color: red;\n",
+                "verify": "syntax"
+            }),
+            &mut index,
+            &mut journal,
+        );
+        assert_eq!(
+            bad_css_create.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(!tmp.join("bad.css").exists());
+
+        // 3. Write broken HTML & CSS directly, verify single-file `path` alias works
+        fs::write(
+            tmp.join("bad.html"),
+            "<html><body><script>function broken( {</script></body></html>\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("bad.css"), ".a { color: red;\n").unwrap();
+
+        let alias_resp = handle_tool_call(
+            "storm_verify_syntax",
+            &json!({ "path": "bad.html" }),
+            &mut index,
+            &mut journal,
+        );
+        let alias_body: Value =
+            serde_json::from_str(alias_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(alias_body["file"], "bad.html");
+        assert_eq!(alias_body["format"], "html");
+        assert_eq!(alias_body["valid"], false);
+        assert!(!alias_body["errors"].as_array().unwrap().is_empty());
+
+        // 4. Workspace-wide storm_verify_syntax counts HTML/CSS and flags both as broken
+        let ws_resp = handle_tool_call("storm_verify_syntax", &json!({}), &mut index, &mut journal);
+        let ws_body: Value =
+            serde_json::from_str(ws_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ws_body["filesChecked"], 2);
+        assert_eq!(ws_body["valid"], false);
+        assert_eq!(ws_body["brokenFiles"].as_array().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }
