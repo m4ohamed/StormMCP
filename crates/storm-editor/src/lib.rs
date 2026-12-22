@@ -1033,6 +1033,28 @@ pub fn apply_transactional_replace(
     })
 }
 
+fn ambiguous_match_lines_summary(content: &str, needle: &str, max_show: usize) -> String {
+    let mut lines: Vec<usize> = Vec::new();
+    let mut total = 0usize;
+    for (byte_idx, _) in content.match_indices(needle) {
+        total += 1;
+        if lines.len() < max_show {
+            let line_num = content[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1;
+            lines.push(line_num);
+        }
+    }
+    let formatted = lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if total > lines.len() {
+        format!("[{}, ... ({} more)]", formatted, total - lines.len())
+    } else {
+        format!("[{}]", formatted)
+    }
+}
+
 pub fn apply_transactional_replace_with_options(
     path: &Path,
     old_text: &str,
@@ -1097,6 +1119,7 @@ pub fn apply_transactional_replace_with_options(
         };
     }
     if !replace_all && match_count > 1 {
+        let lines_summary = ambiguous_match_lines_summary(&original, old_text, 10);
         return TxEditResult {
             committed: false,
             rolled_back: true,
@@ -1104,8 +1127,8 @@ pub fn apply_transactional_replace_with_options(
             tx_id: None,
             file: file_display,
             message: format!(
-                "Ambiguous edit: `oldText` matched {} locations. Set `replaceAll: true` to replace all occurrences.",
-                match_count
+                "Ambiguous edit: `oldText` matched {} locations at lines {}. Set `replaceAll: true` to replace all occurrences.",
+                match_count, lines_summary
             ),
             syntax_errors: Vec::new(),
             lines_before,
@@ -1317,6 +1340,7 @@ pub fn apply_transactional_batch(
             continue;
         }
         if match_count > 1 {
+            let lines_summary = ambiguous_match_lines_summary(&original, &item.old_text, 10);
             any_failed = true;
             results.push(TxEditResult {
                 committed: false,
@@ -1325,8 +1349,8 @@ pub fn apply_transactional_batch(
                 tx_id: None,
                 file: file_display,
                 message: format!(
-                    "Ambiguous edit: `oldText` matched {} locations.",
-                    match_count
+                    "Ambiguous edit: `oldText` matched {} locations at lines {}.",
+                    match_count, lines_summary
                 ),
                 syntax_errors: Vec::new(),
                 lines_before,
@@ -3222,6 +3246,46 @@ mod tests {
         atomic_write_file_with_mode(&target, b"hello", None).unwrap();
         atomic_write_file_with_mode(&target, b"world", None).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "world");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_edit_reports_matching_line_numbers() {
+        let dir = std::env::temp_dir().join("storm_ambiguous_lines_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("sample.txt");
+        fs::write(&target, "alpha\nbeta\ntarget_token\ngamma\ntarget_token\n").unwrap();
+
+        let res = apply_transactional_replace(&target, "target_token", "new", false, false);
+        assert!(!res.committed);
+        assert!(res.rolled_back);
+        assert!(
+            res.message.contains("lines [3, 5]"),
+            "expected matching line numbers in error message, got: {}",
+            res.message
+        );
+
+        let res_opt = apply_transactional_replace_with_options(
+            &target,
+            "target_token",
+            "new",
+            false,
+            Some(1),
+            false,
+            false,
+        );
+        assert!(!res_opt.committed);
+        assert!(
+            res_opt.message.contains("lines [3, 5]"),
+            "expected matching line numbers in replace_with_options error, got: {}",
+            res_opt.message
+        );
+
+        assert_eq!(
+            ambiguous_match_lines_summary("x\nx\nx\nx\n", "x", 2),
+            "[1, 2, ... (2 more)]"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

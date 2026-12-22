@@ -512,8 +512,60 @@ fn preset_command(preset: &str) -> Option<(&'static str, &'static [&'static str]
         "go_test" => Some(("go", &["test", "./..."])),
         "mvn_compile" => Some(("mvn", &["-q", "test-compile"])),
         "gradle_compile" => Some(("gradle", &["compileKotlin"])),
+        "python_compile" => Some(("python3", &["-m", "compileall", "-q", "."])),
+        "python_unittest" => Some(("python3", &["-m", "unittest"])),
         _ => None,
     }
+}
+
+fn run_javac_check(root: &Path, timeout: Duration) -> std::io::Result<std::process::Output> {
+    let mut java_files: Vec<String> = Vec::new();
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .standard_filters(true)
+        .hidden(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_str().unwrap_or("");
+            name != ".git" && name != "target" && name != "build" && name != "out"
+        });
+    for entry_res in builder.build() {
+        let Ok(entry) = entry_res else { continue };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("java"))
+        {
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            java_files.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    if java_files.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No .java source files found in workspace.",
+        ));
+    }
+    java_files.sort();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_out = std::env::temp_dir().join(format!("storm_javac_{}_{}", std::process::id(), ts));
+    fs::create_dir_all(&tmp_out)?;
+    let mut args: Vec<String> = vec![
+        "-proc:none".to_string(),
+        "-d".to_string(),
+        tmp_out.to_string_lossy().into_owned(),
+    ];
+    args.extend(java_files);
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let res = run_command_with_timeout("javac", &arg_refs, root, timeout);
+    let _ = fs::remove_dir_all(&tmp_out);
+    res
 }
 
 fn detect_check_preset(root: &Path) -> Option<&'static str> {
@@ -600,16 +652,21 @@ fn run_semantic_gate(root: &Path, args: &Value) -> Result<String, String> {
     if preset == "dotnet_build" && is_unity_project_without_csproj(root) {
         return Err(UNITY_MISSING_CSPROJ_HINT.to_string());
     }
-    let Some((prog, cmd_args)) = preset_command(preset) else {
-        return Err(format!("Unsupported checkPreset: '{}'", preset));
-    };
     let timeout = Duration::from_secs(
         args.get("checkTimeoutSecs")
             .and_then(|v| v.as_u64())
             .unwrap_or(60)
             .clamp(5, 300),
     );
-    match run_command_with_timeout(prog, cmd_args, root, timeout) {
+    let run_res = if preset == "javac" {
+        run_javac_check(root, timeout)
+    } else {
+        let Some((prog, cmd_args)) = preset_command(preset) else {
+            return Err(format!("Unsupported checkPreset: '{}'", preset));
+        };
+        run_command_with_timeout(prog, cmd_args, root, timeout)
+    };
+    match run_res {
         Ok(out) if out.status.success() => Ok(preset.to_string()),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -799,13 +856,14 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             .then_with(|| a.cmp(b))
     });
 
-    let per_file_hits: Vec<(&str, Vec<SearchHit>)> = if file_keys.len() >= 64 {
+    let mut per_file_hits: Vec<(String, Vec<SearchHit>)> = if file_keys.len() >= 64 {
         file_keys
             .par_iter()
             .copied()
             .filter_map(|rel| {
                 let (content, _) = index.files.get(rel)?;
                 scan_file_matches(rel, content, &re, context_lines)
+                    .map(|(r, h)| (r.to_string(), h))
             })
             .collect()
     } else {
@@ -815,12 +873,89 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             .filter_map(|rel| {
                 let (content, _) = index.files.get(rel)?;
                 scan_file_matches(rel, content, &re, context_lines)
+                    .map(|(r, h)| (r.to_string(), h))
             })
             .collect()
     };
 
+    // Also scan .gitignore-filtered non-AST text files (e.g. .html, .css, .json, .xml, .md)
+    // when explicit `extensions` are requested and aren't fully covered by AST index.
+    if !extensions.is_empty() {
+        let mut extra_rels: Vec<(String, PathBuf)> = Vec::new();
+        let mut builder = WalkBuilder::new(&index.canonical_root);
+        builder
+            .standard_filters(true)
+            .hidden(true)
+            .filter_entry(|entry| entry.file_name().to_str() != Some(".git"));
+        for entry_res in builder.build() {
+            let Ok(entry) = entry_res else { continue };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let abs = entry.path();
+            let ext = abs
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !extensions.iter().any(|wanted| wanted == &ext) {
+                continue;
+            }
+            let rel = abs
+                .strip_prefix(&index.canonical_root)
+                .or_else(|_| abs.strip_prefix(&index.root))
+                .unwrap_or(abs)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if index.files.contains_key(&rel) {
+                continue;
+            }
+            if exclude_tests && is_test_path(&rel) {
+                continue;
+            }
+            if !include_filters.is_empty()
+                && !include_filters.iter().any(|inc| rel.contains(inc.as_str()))
+            {
+                continue;
+            }
+            if exclude_filters.iter().any(|exc| rel.contains(exc.as_str())) {
+                continue;
+            }
+            extra_rels.push((rel, abs.to_path_buf()));
+        }
+        if !extra_rels.is_empty() {
+            const MAX_UNINDEXED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+            extra_rels.sort_by(|(a, _), (b, _)| {
+                is_test_path(a)
+                    .cmp(&is_test_path(b))
+                    .then_with(|| a.matches('/').count().cmp(&b.matches('/').count()))
+                    .then_with(|| a.cmp(b))
+            });
+            for (rel, abs) in extra_rels {
+                let Ok(meta) = fs::metadata(&abs) else {
+                    continue;
+                };
+                if meta.len() > MAX_UNINDEXED_FILE_BYTES {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&abs) else {
+                    continue;
+                };
+                if bytes.contains(&0) {
+                    continue;
+                }
+                let Ok(content) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                if let Some((_, hits)) = scan_file_matches(&rel, &content, &re, context_lines) {
+                    per_file_hits.push((rel, hits));
+                }
+            }
+        }
+    }
+
     let mut matches = Vec::new();
-    let mut matched_files: HashSet<&str> = HashSet::new();
+    let mut matched_files: HashSet<String> = HashSet::new();
     let mut used_tokens = 0usize;
     let mut truncated = false;
 
@@ -832,7 +967,7 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
                 "column": col_num,
                 "snippet": snippet
             });
-            let mut entry_tokens = estimate_tokens(rel) + estimate_tokens(&snippet) + 12;
+            let mut entry_tokens = estimate_tokens(&rel) + estimate_tokens(&snippet) + 12;
             if let Some(ctx_joined) = ctx_opt {
                 entry_tokens += estimate_tokens(&ctx_joined);
                 entry["context"] = Value::String(ctx_joined);
@@ -846,7 +981,7 @@ fn handle_search_code(args: &Value, index: &mut WorkspaceIndex) -> Value {
             }
 
             used_tokens += entry_tokens;
-            matched_files.insert(rel);
+            matched_files.insert(rel.clone());
             matches.push(entry);
         }
     }
@@ -2800,13 +2935,18 @@ fn handle_tool_call(
                     .unwrap_or(60)
                     .clamp(5, 300),
             );
-            let Some((prog, cmd_args)) = preset_command(preset) else {
-                return err_text(format!("Unsupported preset: '{}'", preset));
-            };
             if preset == "dotnet_build" && is_unity_project_without_csproj(&index.root) {
                 return err_text(UNITY_MISSING_CSPROJ_HINT);
             }
-            match run_command_with_timeout(prog, cmd_args, &index.root, timeout) {
+            let run_res = if preset == "javac" {
+                run_javac_check(&index.root, timeout)
+            } else {
+                let Some((prog, cmd_args)) = preset_command(preset) else {
+                    return err_text(format!("Unsupported preset: '{}'", preset));
+                };
+                run_command_with_timeout(prog, cmd_args, &index.root, timeout)
+            };
+            match run_res {
                 Ok(out) => ok_json(&json!({
                     "preset": preset,
                     "success": out.status.success(),
@@ -4542,6 +4682,33 @@ mod tests {
         let updated = fs::read_to_string(tmp.join("client/host.html")).unwrap();
         assert_eq!(updated.matches("class=\"on\"").count(), 2);
         assert_eq!(updated.matches("class=\"off\"").count(), 0);
+
+        // storm_search_code must also find matches in .html files when extensions=['html'].
+        let search_res = handle_search_code(
+            &json!({
+                "query": "class=\"on\"",
+                "extensions": ["html"]
+            }),
+            &mut index,
+        );
+        let search_text = search_res["content"][0]["text"].as_str().unwrap_or("");
+        let search_json: Value = serde_json::from_str(search_text).unwrap();
+        assert_eq!(search_json["totalMatches"], 1);
+        assert_eq!(search_json["filesMatched"], 1);
+        assert_eq!(search_json["matches"][0]["file"], "client/host.html");
+
+        // javac and python_compile/python_unittest presets must be supported.
+        assert_eq!(
+            preset_command("python_compile"),
+            Some(("python3", &["-m", "compileall", "-q", "."][..]))
+        );
+        assert_eq!(
+            preset_command("python_unittest"),
+            Some(("python3", &["-m", "unittest"][..]))
+        );
+        let javac_empty = run_javac_check(&tmp, Duration::from_secs(10));
+        assert!(javac_empty.is_err());
+        assert!(javac_empty.unwrap_err().to_string().contains("No .java source files"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
